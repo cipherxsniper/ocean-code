@@ -1,0 +1,6 @@
+Ocean Code (customer edition)
+Copyright (c) 2026 Thomas Lee Harvey / Omega Software. All rights reserved.
+
+You may install and run this client for your own use. It needs an active Ocean Code Premium subscription
+(https://buy.stripe.com/7sY8wOdf14t7bVx2JOa7E3p) to reach Ocean Code Cloud, or your own model key.
+You may not resell, sublicense, or use it to build a competing service. No warranty.
