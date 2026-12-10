@@ -43,7 +43,9 @@ Config: ~/.ocean/config.json   Project memory: OCEAN.md   Settings (permissions,
 import argparse
 import atexit
 import base64
+import contextlib
 import difflib
+import io
 import fnmatch
 import glob as _glob
 import hashlib
@@ -90,7 +92,7 @@ def deck(kind, **d):
             pass
 
 
-VERSION = "4.11.0"
+VERSION = "4.12.0"
 EDITION = "CUSTOMER"
 HOME = os.environ.get("OCEAN_HOME") or os.path.expanduser("~/.ocean")   # tests set OCEAN_HOME: they must never touch the real one
 CFG_PATH = os.path.join(HOME, "config.json")
@@ -5503,9 +5505,73 @@ def wizard_init():
     print(DIM("\n  run: ") + FOAM("ocean") + DIM(" to start, or ") + FOAM("ocean -p \"your task\"") + DIM(" for one-shot."))
 
 
+def mcp_server_main():
+    """ocean mcp-server -- owner 2026-12-10, "launch an ocean code cli mcp server": Ocean Code AS an
+    MCP server over stdio (the inverse of /mcp, which makes it a CLIENT of other servers). One tool,
+    ocean_task(prompt, cwd?): runs a real task through this CLI's own agent loop (plan/act/verify,
+    same as `ocean -p PROMPT --yes`) and returns the result. auto_yes is required, not optional --
+    stdin is occupied by the MCP protocol here, so there's no terminal to ask a human at each step;
+    trust is established once, at the point the client configures this server, same as any other
+    MCP tool that can write files or run commands."""
+    cfg = load_cfg()
+
+    def send(msg):
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        method, mid, params = req.get("method"), req.get("id"), req.get("params") or {}
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": "2025-06-18", "serverInfo": {"name": "ocean-code", "version": VERSION},
+                "capabilities": {"tools": {}}}})
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+                {"name": "ocean_task",
+                 "description": "Run a coding task through Ocean Code's own agent loop (plan, act, "
+                                 "verify, self-critique, fix) and return the result. Full file/bash "
+                                 "access in the given directory, same as `ocean -p PROMPT --yes`.",
+                 "inputSchema": {"type": "object",
+                                  "properties": {"prompt": {"type": "string", "description": "the task to do"},
+                                                  "cwd": {"type": "string", "description": "working directory (default: current)"}},
+                                  "required": ["prompt"]}}]}})
+        elif method == "tools/call" and mid is not None:
+            # 2026-12-10 fix (caught by an actual end-to-end test, not visible from reading the code):
+            # Session.say()/Spinner print normal interactive progress to stdout, which would otherwise
+            # corrupt the JSON-RPC stream real MCP clients parse line-by-line. Redirect it away for the
+            # duration of the task, then send our own response on the real stdout afterward.
+            real_stdout = sys.stdout
+            try:
+                args = params.get("arguments") or {}
+                root = os.path.realpath(args.get("cwd") or os.getcwd())
+                with contextlib.redirect_stdout(io.StringIO()):
+                    s = Session(cfg, root, auto_yes=True)
+                    result = (s.super_turn if s.super_on else s.turn)(args.get("prompt", ""))
+                sys.stdout = real_stdout
+                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": result or ""}], "isError": False}})
+            except Exception as e:  # noqa: BLE001
+                sys.stdout = real_stdout
+                send({"jsonrpc": "2.0", "id": mid,
+                      "result": {"content": [{"type": "text", "text": f"ERROR: {type(e).__name__}: {e}"}], "isError": True}})
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"message": f"unknown method {method!r}"}})
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "init":
         wizard_init()
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "mcp-server":
+        mcp_server_main()
         return
     ap = argparse.ArgumentParser(prog="ocean", description="Ocean Code - a coding agent on your own Ocean Blue models")
     ap.add_argument("-p", "--print", dest="prompt", help="run one task and exit")
