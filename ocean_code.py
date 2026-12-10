@@ -90,7 +90,7 @@ def deck(kind, **d):
             pass
 
 
-VERSION = "4.10.0"
+VERSION = "4.11.0"
 EDITION = "CUSTOMER"
 HOME = os.environ.get("OCEAN_HOME") or os.path.expanduser("~/.ocean")   # tests set OCEAN_HOME: they must never touch the real one
 CFG_PATH = os.path.join(HOME, "config.json")

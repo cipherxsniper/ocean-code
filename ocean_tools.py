@@ -12,9 +12,11 @@ Stdlib only. Imported by ocean_code.py; every tool here has the same (root, args
 import html
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -118,7 +120,10 @@ def t_multi_edit(root, a, s=None):
 
 # ---------------------------------------------------------------- MCP (HTTP) client
 def mcp_servers():
-    """Claude Code's HTTP MCP servers (~/.claude.json mcpServers, user scope) + ~/.ocean/mcp.json (same shape)."""
+    """Claude Code's MCP servers (~/.claude.json mcpServers, user scope) + ~/.ocean/mcp.json (same shape).
+    2026-12-10 (owner: "adopt mcp context protocol[,] anthropic's existing servers[:] github postgres aws"):
+    both real MCP transports now, not just HTTP -- the official Anthropic-maintained servers (github,
+    postgres, filesystem, ...) ship as stdio (a command to spawn), which this didn't support before."""
     out = {}
     for p in (os.path.expanduser("~/.claude.json"), os.path.join(HOME, "mcp.json")):
         try:
@@ -127,27 +132,51 @@ def mcp_servers():
             continue
         for name, sv in (d.get("mcpServers") or {}).items():
             if (sv.get("type") in ("http", "streamable-http") or sv.get("url")) and sv.get("url"):
-                out[name] = {"url": sv["url"], "headers": sv.get("headers") or {}, "from": os.path.basename(p)}
+                out[name] = {"transport": "http", "url": sv["url"], "headers": sv.get("headers") or {}, "from": os.path.basename(p)}
+            elif sv.get("command"):
+                out[name] = {"transport": "stdio", "command": sv["command"], "args": sv.get("args") or [],
+                             "env": sv.get("env") or {}, "from": os.path.basename(p)}
     return out
 
 
 class MCP:
-    _sessions = {}
+    """2026-12-10: supports both real MCP transports. HTTP/streamable-http (unchanged from before) and
+    stdio (new) -- a local command spawned once per server name and kept alive across calls, talking
+    newline-delimited JSON-RPC over stdin/stdout, the way the official Anthropic servers (github,
+    postgres, filesystem, ...) actually ship."""
+    _sessions = {}      # http: name -> session id
+    _procs = {}         # stdio: name -> Popen
+    _queues = {}        # stdio: name -> Queue of raw stdout lines
+    _initialized = set()  # stdio: names that completed the initialize handshake
 
     def __init__(self, name):
         sv = mcp_servers().get(name)
         if not sv:
             raise ValueError(f"no MCP server {name!r}; have: {', '.join(mcp_servers()) or 'none'}")
-        self.name, self.url, self.headers = name, sv["url"], dict(sv["headers"])
-        self.sid, self.n = MCP._sessions.get(name), 0
+        self.name, self.transport, self.n = name, sv["transport"], 0
+        if self.transport == "http":
+            self.url, self.headers = sv["url"], dict(sv["headers"])
+            self.sid = MCP._sessions.get(name)
+        else:
+            self.command, self.args, self.env = sv["command"], sv["args"], sv["env"]
 
-    def _rpc(self, method, params=None, notify=False, timeout=60):
-        self.n += 1
-        body = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            body["params"] = params
-        if not notify:
-            body["id"] = self.n
+    def _spawn(self):
+        p = MCP._procs.get(self.name)
+        if p is None or p.poll() is not None:
+            full_env = dict(os.environ, **self.env)
+            p = subprocess.Popen([self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, env=full_env)
+            q = queue.Queue()
+
+            def pump(stdout=p.stdout, q=q):
+                for line in stdout:
+                    q.put(line)
+            threading.Thread(target=pump, daemon=True).start()
+            MCP._procs[self.name], MCP._queues[self.name] = p, q
+            MCP._initialized.discard(self.name)
+        return p, MCP._queues[self.name]
+
+    def _rpc_http(self, body, timeout):
         h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": UA, **self.headers}
         if self.sid:
             h["Mcp-Session-Id"] = self.sid
@@ -156,23 +185,57 @@ class MCP:
             self.sid = r.headers.get("Mcp-Session-Id") or self.sid
             raw = r.read().decode("utf-8", "replace")
             ctype = r.headers.get("Content-Type", "")
-        if notify or not raw.strip():
+        if "id" not in body or not raw.strip():
             return None
         if "text/event-stream" in ctype or raw.lstrip().startswith(("event:", "data:")):
             msgs = [json.loads(ln[5:].strip()) for ln in raw.splitlines() if ln.startswith("data:") and ln[5:].strip()]
-            d = next((m for m in msgs if m.get("id") == body.get("id")), msgs[-1] if msgs else {})
-        else:
-            d = json.loads(raw)
+            return next((m for m in msgs if m.get("id") == body.get("id")), msgs[-1] if msgs else {})
+        return json.loads(raw)
+
+    def _rpc_stdio(self, body, timeout):
+        p, q = self._spawn()
+        p.stdin.write(json.dumps(body) + "\n")
+        p.stdin.flush()
+        if "id" not in body:
+            return None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                line = q.get(timeout=max(0.05, deadline - time.time()))
+            except queue.Empty:
+                break
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("id") == body.get("id"):
+                return d
+        raise RuntimeError(f"timed out waiting for a response from {self.name}")
+
+    def _rpc(self, method, params=None, notify=False, timeout=60):
+        self.n += 1
+        body = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            body["params"] = params
+        if not notify:
+            body["id"] = self.n
+        d = (self._rpc_http if self.transport == "http" else self._rpc_stdio)(body, timeout)
+        if not d:
+            return None
         if d.get("error"):
             raise RuntimeError(str(d["error"].get("message") or d["error"])[:300])
         return d.get("result")
 
     def connect(self):
-        if not self.sid:
+        ready = self.sid if self.transport == "http" else (self.name in MCP._initialized)
+        if not ready:
             self._rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                      "clientInfo": {"name": "ocean-code-premium", "version": "1.1"}})
             self._rpc("notifications/initialized", notify=True)
-            MCP._sessions[self.name] = self.sid
+            if self.transport == "http":
+                MCP._sessions[self.name] = self.sid
+            else:
+                MCP._initialized.add(self.name)
         return self
 
     def tools(self):
@@ -188,7 +251,7 @@ def t_mcp(root, a, s=None):
     server = a.get("server")
     if not server:
         sv = mcp_servers()
-        return "MCP servers: " + (", ".join(f"{k} ({v['from']})" for k, v in sv.items()) or "none set up")
+        return "MCP servers: " + (", ".join(f"{k} [{v['transport']}] ({v['from']})" for k, v in sv.items()) or "none set up")
     try:
         m = MCP(server)
         if not a.get("tool"):
