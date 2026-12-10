@@ -16,6 +16,7 @@ nav:
   - Quickstart: quickstart.md
   - Themes: themes.md
   - Skills authoring: skills.md
+  - MCP: mcp.md
   - Config reference: config.md
 markdown_extensions:
   - admonition
