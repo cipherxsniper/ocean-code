@@ -90,7 +90,7 @@ def deck(kind, **d):
             pass
 
 
-VERSION = "4.9.0"
+VERSION = "4.10.0"
 EDITION = "CUSTOMER"
 HOME = os.environ.get("OCEAN_HOME") or os.path.expanduser("~/.ocean")   # tests set OCEAN_HOME: they must never touch the real one
 CFG_PATH = os.path.join(HOME, "config.json")
@@ -2866,6 +2866,26 @@ class Session:
         factor = float(self.cfg.get("ctx_factor", 1.6)) if ctx >= 12000 else 3.0
         return max(4000, int((ctx - int(ep.get("max_tokens", 1024))) * factor))
 
+    def _harvest_before_drop(self):
+        """2026-12-10 (owner: "drop old turn unless we can actively learn from them"): fit() is about to pop
+        msgs[1] for good. If msgs[1]/msgs[2] is a (user, assistant) pair where the assistant made a tool call
+        that didn't error, record it as a lesson before it's gone -- same learn_record() the mission-end path
+        already uses, just triggered by context pressure instead of a finished mission. Never raises: learning
+        from a dropped turn must never be the reason a long session breaks."""
+        if len(self.msgs) < 3:
+            return
+        u, a = self.msgs[1], self.msgs[2]
+        if u.get("role") != "user" or a.get("role") != "assistant":
+            return
+        try:
+            call, _ = parse_tool(a.get("content", ""))
+            if not call or "error" in call:
+                return
+            key, _, _ = self.brains.resolve(self.brain)
+            learn_record([u, a], key, self.brains.last.get("label") or self.brain, source="auto_compact")
+        except Exception:  # noqa: BLE001
+            pass
+
     def fit(self, ep):
         """Squeeze the conversation into the brain's window: shorten old tool results first, then drop the oldest turns."""
         lim = self.budget(ep)
@@ -2876,6 +2896,7 @@ class Session:
             if m["role"] == "user" and m["content"].startswith("TOOL RESULT") and len(m["content"]) > 300:
                 m["content"] = m["content"][:240] + "\n... (older output trimmed)"
         while size() > lim and len(self.msgs) > 3:
+            self._harvest_before_drop()
             self.msgs.pop(1)
         if size() > lim:                                                   # one huge message: cut its middle
             m = self.msgs[-1]
