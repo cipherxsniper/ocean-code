@@ -1,0 +1,23 @@
+site_name: Ocean Code
+site_description: An AI coding agent CLI on your own Ocean Blue models
+repo_url: https://github.com/cipherxsniper/ocean-code
+theme:
+  name: material
+  palette:
+    - scheme: slate
+      primary: teal
+      accent: cyan
+  features:
+    - navigation.sections
+    - content.code.copy
+nav:
+  - Home: index.md
+  - Install: install.md
+  - Quickstart: quickstart.md
+  - Themes: themes.md
+  - Skills authoring: skills.md
+  - Config reference: config.md
+markdown_extensions:
+  - admonition
+  - pymdownx.highlight
+  - pymdownx.superfences
