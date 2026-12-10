@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  syntax-and-smoke-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: byte-compile every module
+        run: python3 -m py_compile ocean_code.py ocean_deck.py agentproof_local.py ocean_tools.py ocean_probe.py ocean_evolve.py ocean_hud.py ocean_iq.py ocean_blue_free_gpu.py
+      - run: python3 ocean_code.py --version
+      - name: ocean init (no GPU on this runner -- should recommend "free" and not crash)
+        run: python3 ocean_code.py init
+      - name: every theme loads without error
+        run: |
+          for t in military ocean code reef midnight sunrise; do
+            OCEAN_THEME=$t python3 ocean_code.py --version
+          done
+
+  syntax-and-smoke-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python ocean_code.py --version
+      - run: python ocean_code.py init
+
+  install-script-shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck install.sh (catches the quoting/portability class of bug, not just syntax)
+        run: shellcheck -s sh install.sh
+
+  install-script-posix-sh:
+    # Termux's default shell is POSIX sh, not bash -- run the real installer under dash (a strict
+    # POSIX sh) in a minimal container, closer to Termux than ubuntu's default bash would be.
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: run install.sh under dash against a disposable HOME
+        run: |
+          apt-get update -q && apt-get install -y -q dash curl ca-certificates python3 >/dev/null
+          export HOME=/tmp/fakehome
+          mkdir -p "$HOME"
+          dash install.sh || true
+          test -x "$HOME/.local/bin/ocean" && echo "ocean launcher installed OK" || (echo "install.sh did not produce a launcher under POSIX sh" && exit 1)
