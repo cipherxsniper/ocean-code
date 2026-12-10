@@ -61,6 +61,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -89,7 +90,7 @@ def deck(kind, **d):
             pass
 
 
-VERSION = "4.8.0"
+VERSION = "4.9.0"
 EDITION = "CUSTOMER"
 HOME = os.environ.get("OCEAN_HOME") or os.path.expanduser("~/.ocean")   # tests set OCEAN_HOME: they must never touch the real one
 CFG_PATH = os.path.join(HOME, "config.json")
@@ -2192,6 +2193,51 @@ def find_skills(root):
     return out
 
 
+def skill_install(repo_spec):
+    """ocean skill install OWNER/REPO (or a full github.com URL) -- owner 2026-12-10, "formalize skills as
+    installable packages... versioned with metadata, badge". Clones the repo, requires a SKILL.md with
+    name+description at the root (the same format `find_skills` already reads), records the source repo
+    and commit sha as provenance, installs to ~/.ocean/skills/<name>. Rejects anything that doesn't look
+    like a real skill rather than silently installing garbage."""
+    m = re.match(r"(?:https?://github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", repo_spec.strip())
+    if not m:
+        return None, f"not a recognizable GitHub repo: {repo_spec!r}  (use owner/repo or a github.com URL)"
+    owner, name = m.group(1), m.group(2)
+    tmp = tempfile.mkdtemp(prefix="ocean_skill_")
+    try:
+        url = f"https://github.com/{owner}/{name}.git"
+        r = subprocess.run(["git", "clone", "--depth", "1", url, tmp], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return None, f"git clone failed: {r.stderr.strip()[:300]}"
+        skill_md = os.path.join(tmp, "SKILL.md")
+        if not os.path.isfile(skill_md):
+            return None, "no SKILL.md at the repo root"
+        txt = open(skill_md, encoding="utf-8", errors="replace").read()
+        mm = re.match(r"---\s*\n(.*?)\n---", txt, re.S)
+        meta = {}
+        if mm:
+            for ln in mm.group(1).splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    meta[k.strip()] = v.strip().strip('"')
+        skill_name = meta.get("name")
+        if not skill_name:
+            return None, "SKILL.md has no 'name' in its frontmatter"
+        if not meta.get("description"):
+            return None, "SKILL.md has no 'description' in its frontmatter"
+        r2 = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tmp, capture_output=True, text=True)
+        sha = r2.stdout.strip() if r2.returncode == 0 else "unknown"
+        dest = os.path.join(HOME, "skills", skill_name)
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        shutil.copytree(tmp, dest, ignore=shutil.ignore_patterns(".git"))
+        with open(os.path.join(dest, ".ocean_skill_meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"source": f"github.com/{owner}/{name}", "sha": sha, "installed_at": time.time()}, f, indent=1)
+        return (skill_name, meta.get("description", ""), sha), None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def t_read_skill(root, a, s=None):
     sk = find_skills(root).get(a["name"])
     if not sk:
@@ -4093,6 +4139,7 @@ HELP = [("/evolve", "improve my own coding rules, keep a change ONLY if it raise
         ("/location [auto|CITY|share|off]", "where you are: Windows location or typed; share posts it on WINK"),
         ("/mcp [SERVER [TOOL {json}]]", "your MCP servers from Claude Code (WINK today): list, tools, call"),
         ("/import claude", "copy your Claude Code skills (open-licensed ones) into Ocean Code"),
+        ("/skill install OWNER/REPO · /skill list", "install a shareable skill package from GitHub, or list what's installed"),
         ("/brain [claude|fast|max|free|auto]", "pick the brain (no arg: show them)"), ("/brains", "live status of every brain"),
         ("/speed", "time every brain right now; auto then uses the fastest one that really answers"),
         ("/warm [on|off|SECONDS]", "keep the GPU brain warm while you chat (answers start in ~1 s instead of ~46 s)"),
@@ -5226,6 +5273,33 @@ def repl(s):
                     for n, why in sk:
                         print(DIM(f"     skipped {n}: {why}"))
                     s.msgs[0]["content"] = system_prompt(s.root, True, with_map=bool(s.cfg.get("repo_map", True)))
+            elif cmd == "/skill":
+                parts = arg.split(None, 1)
+                sub = parts[0] if parts else ""
+                if sub == "install" and len(parts) > 1:
+                    result, err = skill_install(parts[1])
+                    if err:
+                        print(RED("  ⎿ ✗ " + err))
+                    else:
+                        skill_name, desc, sha = result
+                        print(GREEN(f"  ⎿ installed '{skill_name}'") + DIM(f"  {desc[:80]}  ·  {parts[1]}@{sha}"))
+                        s.msgs[0]["content"] = system_prompt(s.root, True, with_map=bool(s.cfg.get("repo_map", True)))
+                elif sub == "list" or not sub:
+                    sk = find_skills(s.root)
+                    if not sk:
+                        print(DIM("  no skills installed  ·  /skill install OWNER/REPO"))
+                    for n, info in sk.items():
+                        meta_p = os.path.join(os.path.dirname(info["path"]), ".ocean_skill_meta.json")
+                        badge = ""
+                        if os.path.isfile(meta_p):
+                            try:
+                                sm = json.load(open(meta_p, encoding="utf-8"))
+                                badge = DIM(f"  [{sm.get('source')}@{sm.get('sha')}]")
+                            except (OSError, ValueError):
+                                pass
+                        print("  " + FOAM(n) + DIM(" -- " + info["description"][:80]) + badge)
+                else:
+                    print(DIM("  /skill install OWNER/REPO  ·  /skill list"))
             elif cmd == "/theme":
                 if arg in ("military", "ocean", "code", "reef", "midnight", "sunrise"):
                     s.cfg["theme"] = arg
