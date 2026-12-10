@@ -92,7 +92,7 @@ def deck(kind, **d):
             pass
 
 
-VERSION = "4.12.0"
+VERSION = "4.13.0"
 EDITION = "CUSTOMER"
 HOME = os.environ.get("OCEAN_HOME") or os.path.expanduser("~/.ocean")   # tests set OCEAN_HOME: they must never touch the real one
 CFG_PATH = os.path.join(HOME, "config.json")
@@ -5505,19 +5505,61 @@ def wizard_init():
     print(DIM("\n  run: ") + FOAM("ocean") + DIM(" to start, or ") + FOAM("ocean -p \"your task\"") + DIM(" for one-shot."))
 
 
+def _run_agent_task(cfg, root, prompt):
+    """Shared by every mcp-server tool: real Session, full capability, agent loop, stdout isolated
+    from the JSON-RPC stream. Returns (result_text, session) so a caller can record a lesson from it."""
+    real_stdout = sys.stdout
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            s = Session(cfg, root, auto_yes=True)
+            result = (s.super_turn if s.super_on else s.turn)(prompt)
+        return result, s
+    finally:
+        sys.stdout = real_stdout
+
+
 def mcp_server_main():
     """ocean mcp-server -- owner 2026-12-10, "launch an ocean code cli mcp server": Ocean Code AS an
-    MCP server over stdio (the inverse of /mcp, which makes it a CLIENT of other servers). One tool,
-    ocean_task(prompt, cwd?): runs a real task through this CLI's own agent loop (plan/act/verify,
-    same as `ocean -p PROMPT --yes`) and returns the result. auto_yes is required, not optional --
-    stdin is occupied by the MCP protocol here, so there's no terminal to ask a human at each step;
-    trust is established once, at the point the client configures this server, same as any other
-    MCP tool that can write files or run commands."""
+    MCP server over stdio (the inverse of /mcp, which makes it a CLIENT of other servers). auto_yes
+    is required, not optional -- stdin is occupied by the MCP protocol here, so there's no terminal
+    to ask a human at each step; trust is established once, at the point the client configures this
+    server, same as any other MCP tool that can write files or run commands.
+
+    Tools:
+      ocean_task(prompt, cwd?)                          -- any task, through the normal agent loop
+      ocean_translate(text, source_lang, target_lang)    -- owner 2026-12-10: "intelligent language
+          to language... keep it on the same path" -- translation runs through the SAME agent loop
+          (so it plans, translates, checks and fixes its own output, same as any other task) rather
+          than a bespoke one-shot call, and is scoped-recalled/relearned per exact language pair via
+          the existing learn_record()/lessons.jsonl system, tagged source="translate:SRC->DST"."""
     cfg = load_cfg()
 
     def send(msg):
         sys.stdout.write(json.dumps(msg) + "\n")
         sys.stdout.flush()
+
+    TOOLS_SCHEMA = [
+        {"name": "ocean_task",
+         "description": "Run a coding task through Ocean Code's own agent loop (plan, act, "
+                         "verify, self-critique, fix) and return the result. Full file/bash "
+                         "access in the given directory, same as `ocean -p PROMPT --yes`.",
+         "inputSchema": {"type": "object",
+                          "properties": {"prompt": {"type": "string", "description": "the task to do"},
+                                          "cwd": {"type": "string", "description": "working directory (default: current)"}},
+                          "required": ["prompt"]}},
+        {"name": "ocean_translate",
+         "description": "Translate text through Ocean Code's own agent loop instead of one raw model "
+                         "call: it plans the translation, does it, then checks and fixes its own "
+                         "output before returning. Recalls what it learned about this exact language "
+                         "pair from past translations, and writes a fresh lesson back after, so the "
+                         "next one in the same pair starts smarter.",
+         "inputSchema": {"type": "object",
+                          "properties": {"text": {"type": "string", "description": "the text to translate"},
+                                          "source_lang": {"type": "string", "description": "e.g. English"},
+                                          "target_lang": {"type": "string", "description": "e.g. French"},
+                                          "cwd": {"type": "string", "description": "working directory (default: current)"}},
+                          "required": ["text", "source_lang", "target_lang"]}},
+    ]
 
     for line in sys.stdin:
         line = line.strip()
@@ -5535,31 +5577,32 @@ def mcp_server_main():
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
-                {"name": "ocean_task",
-                 "description": "Run a coding task through Ocean Code's own agent loop (plan, act, "
-                                 "verify, self-critique, fix) and return the result. Full file/bash "
-                                 "access in the given directory, same as `ocean -p PROMPT --yes`.",
-                 "inputSchema": {"type": "object",
-                                  "properties": {"prompt": {"type": "string", "description": "the task to do"},
-                                                  "cwd": {"type": "string", "description": "working directory (default: current)"}},
-                                  "required": ["prompt"]}}]}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS_SCHEMA}})
         elif method == "tools/call" and mid is not None:
-            # 2026-12-10 fix (caught by an actual end-to-end test, not visible from reading the code):
-            # Session.say()/Spinner print normal interactive progress to stdout, which would otherwise
-            # corrupt the JSON-RPC stream real MCP clients parse line-by-line. Redirect it away for the
-            # duration of the task, then send our own response on the real stdout afterward.
-            real_stdout = sys.stdout
             try:
-                args = params.get("arguments") or {}
+                name, args = params.get("name"), params.get("arguments") or {}
                 root = os.path.realpath(args.get("cwd") or os.getcwd())
-                with contextlib.redirect_stdout(io.StringIO()):
-                    s = Session(cfg, root, auto_yes=True)
-                    result = (s.super_turn if s.super_on else s.turn)(args.get("prompt", ""))
-                sys.stdout = real_stdout
+                if name == "ocean_translate":
+                    src_l, dst_l, text = args.get("source_lang", ""), args.get("target_lang", ""), args.get("text", "")
+                    pair_tag = f"translate:{src_l.strip().lower()}->{dst_l.strip().lower()}"
+                    _, kept = learn_rows()
+                    notes = [r["messages"][-1]["content"][:300] for r in kept if r["meta"].get("source") == "ocean_code:" + pair_tag][-2:]
+                    hint = ("\n\nNotes from past " + src_l + "->" + dst_l + " translations you did:\n"
+                            + "\n---\n".join(notes)) if notes else ""
+                    prompt = (f"Translate the following {src_l} text into {dst_l}. Prove the translation is "
+                              "accurate and natural before giving your final answer (e.g. reason about idiom "
+                              "and register, not just word-for-word). Return ONLY the translated text as your "
+                              "final answer, nothing else." + hint + f"\n\nText to translate:\n{text}")
+                    result, s = _run_agent_task(cfg, root, prompt)
+                    try:
+                        key, _, _ = s.brains.resolve(s.brain)
+                        learn_record(s.msgs[1:], key, s.brains.last.get("label") or s.brain, source=pair_tag)
+                    except Exception:  # noqa: BLE001 -- a lesson failing to save must never fail the translation
+                        pass
+                else:
+                    result, _ = _run_agent_task(cfg, root, args.get("prompt", ""))
                 send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": result or ""}], "isError": False}})
             except Exception as e:  # noqa: BLE001
-                sys.stdout = real_stdout
                 send({"jsonrpc": "2.0", "id": mid,
                       "result": {"content": [{"type": "text", "text": f"ERROR: {type(e).__name__}: {e}"}], "isError": True}})
         elif mid is not None:
