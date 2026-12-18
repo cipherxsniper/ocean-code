@@ -73,7 +73,55 @@ def save_song(song):
 
 # ---------------------------------------------------------------- TV channels
 def tv_channels():
-    ch = [{"name": "Earth Live: Americas (GOES-East)", "kind": "hls", "src": TV_BASE + "east/stream.m3u8",
+    # Real public live-TV streams, verified reachable 2026-12-09, independent of the Omega server — these play FIRST so
+    # "turn on the TV" shows actual live television even when aioceanblue.com is down.
+    ch = [{"name": "NASA TV (live)", "kind": "hls",
+           "src": "https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8",
+           "about": "NASA's public channel — live mission coverage, launches and briefings"},
+          {"name": "France 24 English (live news)", "kind": "hls",
+           "src": "https://static.france24.com/live/F24_EN_LO_HLS/live_web.m3u8",
+           "about": "France 24 English — 24-hour international news"},
+          {"name": "DW English (live news)", "kind": "hls",
+           "src": "https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8",
+           "about": "Deutsche Welle English — world news and documentaries"},
+          {"name": "Red Bull TV (live)", "kind": "hls",
+           "src": "https://rbmn-live.akamaized.net/hls/live/590964/BoRB-AT/master.m3u8",
+           "about": "Red Bull TV — live sports, music and adventure"},
+          # v6.4: more public free-to-air live streams, each verified reachable 2026-12-14.
+          {"name": "France 24 French (live news)", "kind": "hls",
+           "src": "https://static.france24.com/live/F24_FR_LO_HLS/live_web.m3u8",
+           "about": "France 24 en français — 24-hour international news"},
+          {"name": "France 24 Spanish (live news)", "kind": "hls",
+           "src": "https://static.france24.com/live/F24_ES_LO_HLS/live_web.m3u8",
+           "about": "France 24 en español — noticias internacionales 24h"},
+          {"name": "France 24 Arabic (live news)", "kind": "hls",
+           "src": "https://static.france24.com/live/F24_AR_LO_HLS/live_web.m3u8",
+           "about": "France 24 Arabic — 24-hour international news"},
+          {"name": "DW German (live news)", "kind": "hls",
+           "src": "https://dwamdstream101.akamaized.net/hls/live/2015524/dwstream101/index.m3u8",
+           "about": "Deutsche Welle Deutsch — world news and documentaries"},
+          {"name": "DW Spanish (live news)", "kind": "hls",
+           "src": "https://dwamdstream104.akamaized.net/hls/live/2015530/dwstream104/index.m3u8",
+           "about": "Deutsche Welle en español — noticias y documentales"},
+          {"name": "DW Arabic (live news)", "kind": "hls",
+           "src": "https://dwamdstream103.akamaized.net/hls/live/2015526/dwstream103/index.m3u8",
+           "about": "Deutsche Welle Arabic — world news and documentaries"},
+          {"name": "CGTN English (live news)", "kind": "hls",
+           "src": "https://news.cgtn.com/resource/live/english/cgtn-news.m3u8",
+           "about": "CGTN — 24-hour English-language world news"},
+          {"name": "CNA Channel NewsAsia (live)", "kind": "hls",
+           "src": "https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8",
+           "about": "Channel NewsAsia — Asia-focused 24-hour news"},
+          {"name": "Arirang (Korea, live)", "kind": "hls",
+           "src": "https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8",
+           "about": "Arirang — Korea's English-language public channel"},
+          {"name": "RT News English (live)", "kind": "hls",
+           "src": "https://rt-glb.rttv.com/live/rtnews/playlist.m3u8",
+           "about": "RT — 24-hour news (state-funded; one perspective among many)"},
+          {"name": "NASA TV Media (live)", "kind": "hls",
+           "src": "https://ntv2.akamaized.net/hls/live/2013923/NASA-NTV2-HLS/master.m3u8",
+           "about": "NASA's media channel — raw mission feeds and press events"},
+          {"name": "Earth Live: Americas (GOES-East)", "kind": "hls", "src": TV_BASE + "east/stream.m3u8",
            "about": "a live loop of the whole Earth from the GOES-East weather satellite"},
           {"name": "Earth Live: Pacific (GOES-West)", "kind": "hls", "src": TV_BASE + "west/stream.m3u8",
            "about": "a live loop of the Pacific side of Earth from the GOES-West satellite"}]
@@ -297,6 +345,7 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>OCEAN DECK //
 :root{--g:#22e05a;--g2:#0f7a30;--dim:#3c6b4a;--bg:#020805;--panel:rgba(4,20,10,.82);--line:#14532d;--amber:#ffb000;--red:#ff3b3b;--cy:#46d8ff}
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:#c8ffd8;font:13px/1.4 "Cascadia Mono",Consolas,"DejaVu Sans Mono",monospace;overflow:hidden}
 #rain{position:fixed;inset:0;z-index:0;opacity:.35}
+#sea{position:fixed;inset:0;z-index:0;opacity:.55;pointer-events:none}
 .top{position:relative;z-index:2;display:flex;align-items:center;gap:14px;padding:6px 12px;border-bottom:1px solid var(--line);background:rgba(0,0,0,.7)}
 .cls{background:var(--g);color:#000;font-weight:700;padding:1px 8px;letter-spacing:2px}
 .ttl{color:var(--g);letter-spacing:3px;font-weight:700}.sub{color:var(--dim)}.sp{flex:1}
@@ -356,7 +405,7 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>OCEAN DECK //
 #gs .beam{stroke:#22e05a;stroke-width:2;opacity:.5;animation:ping 1.1s linear infinite}
 @keyframes ping{0%{opacity:.7}100%{opacity:0}}
 #gstxt{color:#22e05a;letter-spacing:3px;margin-top:14px;font-size:13px}
-</style></head><body><canvas id="rain"></canvas>
+</style></head><body><canvas id="rain"></canvas><canvas id="sea"></canvas>
 <div id="gs"><svg viewBox="0 0 140 140"><circle class="beam" cx="70" cy="70" r="30" fill="none"/><circle class="beam" cx="70" cy="70" r="46" fill="none" style="animation-delay:.5s"/>
  <g class="dish"><ellipse cx="70" cy="60" rx="34" ry="16" fill="none" stroke="#22e05a" stroke-width="2"/><line x1="70" y1="60" x2="70" y2="110" stroke="#22e05a" stroke-width="3"/><circle cx="70" cy="60" r="3" fill="#bfffd0"/></g></svg>
  <div id="gstxt">◉ GROUND STATION · ACQUIRING SATELLITES…</div></div>
@@ -389,6 +438,32 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>OCEAN DECK //
 const T="__TOKEN__",$=s=>document.querySelector(s);
 // binary rain
 const cv=$("#rain"),cx=cv.getContext("2d");let cols=[];function rs(){cv.width=innerWidth;cv.height=innerHeight;cols=Array(Math.ceil(cv.width/14)).fill(0).map(()=>Math.random()*-60)}rs();onresize=rs;
+// v5.0 ocean of creatures — bubbles, a school of fish, and a dolphin that jumps the surface. Light on CPU; fun to watch.
+(function(){const c=$("#sea"),x=c.getContext("2d");let W,H,surf,t=0;
+function R(){W=c.width=innerWidth;H=c.height=innerHeight;surf=H*0.15;}R();addEventListener("resize",R);
+const rnd=(a,b)=>a+Math.random()*(b-a),FC=["#46d8ff","#5bffd0","#7fb8ff","#39e0a0","#9ad8ff"];
+let bub=[],fish=[],dolph=null;
+for(let i=0;i<34;i++)bub.push({x:Math.random(),y:Math.random(),r:rnd(1.5,4),s:rnd(.25,.8)});
+function mkfish(){const dir=Math.random()<.5?1:-1;return{x:dir>0?-.06:1.06,y:rnd(surf/H+.06,.96),vx:dir*rnd(.0007,.0024),sc:rnd(.6,1.6),col:FC[(Math.random()*FC.length)|0],wig:rnd(0,6.28)};}
+for(let i=0;i<16;i++){const f=mkfish();f.x=Math.random();fish.push(f);}
+function fishDraw(f){const px=f.x*W,py=f.y*H,s=10*f.sc,d=Math.sign(f.vx)||1;x.save();x.translate(px,py);x.scale(d,1);x.globalAlpha=.85;x.fillStyle=f.col;
+ x.beginPath();x.ellipse(0,0,s,s*.52,0,0,6.28);x.fill();
+ x.beginPath();x.moveTo(-s,0);x.lineTo(-s-s*.8,-s*.5);x.lineTo(-s-s*.8,s*.5);x.closePath();x.fill();
+ x.fillStyle="#021";x.beginPath();x.arc(s*.5,-s*.12,s*.12,0,6.28);x.fill();x.restore();}
+function dolphDraw(){if(!dolph)return;dolph.p+=.006;if(dolph.p>=1){dolph=null;return;}
+ const p=dolph.p,px=(dolph.x0+dolph.dir*dolph.span*p)*W,arc=Math.sin(p*Math.PI),py=surf-arc*dolph.h*H;
+ x.save();x.translate(px,py);x.scale(dolph.dir,1);x.rotate(Math.cos(p*Math.PI)*0.8);x.globalAlpha=.92;x.fillStyle="#bfe9ff";
+ x.beginPath();x.ellipse(0,0,26,9,0,0,6.28);x.fill();
+ x.beginPath();x.moveTo(-26,0);x.lineTo(-42,-11);x.lineTo(-34,2);x.closePath();x.fill();
+ x.beginPath();x.moveTo(2,-7);x.lineTo(13,-21);x.lineTo(17,-6);x.closePath();x.fill();x.restore();}
+function sea(){t++;x.clearRect(0,0,W,H);
+ const g=x.createLinearGradient(0,surf,0,H);g.addColorStop(0,"rgba(10,60,90,0)");g.addColorStop(.15,"rgba(8,46,74,.25)");g.addColorStop(1,"rgba(2,16,28,.55)");x.fillStyle=g;x.fillRect(0,surf,W,H-surf);
+ x.strokeStyle="rgba(90,220,255,.35)";x.lineWidth=2;x.beginPath();for(let i=0;i<=W;i+=8){const y=surf+Math.sin(i*.02+t*.03)*4+Math.sin(i*.05+t*.05)*2;i?x.lineTo(i,y):x.moveTo(i,y);}x.stroke();
+ for(const b of bub){b.y-=b.s/260;if(b.y*H<surf){b.y=1+Math.random()*.1;b.x=Math.random();}x.fillStyle="rgba(120,230,255,.5)";x.beginPath();x.arc(b.x*W+Math.sin(b.y*20)*4,b.y*H,b.r,0,6.28);x.fill();}
+ for(const f of fish){f.x+=f.vx;f.wig+=.1;f.y+=Math.sin(f.wig)*.0006;if(f.x>1.12||f.x<-.12)Object.assign(f,mkfish());fishDraw(f);}
+ if(!dolph&&Math.random()<.004){const D=Math.random()<.5?1:-1;dolph={p:0,dir:D,x0:D>0?-.1:1.1,span:rnd(.5,.85),h:rnd(.1,.19)};}dolphDraw();
+ requestAnimationFrame(sea);}
+sea();})();
 setInterval(()=>{cx.fillStyle="rgba(2,8,5,.12)";cx.fillRect(0,0,cv.width,cv.height);cx.font="13px monospace";cols.forEach((y,i)=>{cx.fillStyle=Math.random()<.04?"#bfffd0":"#1fae4a";cx.fillText(Math.random()<.5?"0":"1",i*14,y*14);cols[i]=y*14>cv.height&&Math.random()>.97?0:y+1})},55);
 setInterval(()=>$("#clock").textContent=new Date().toISOString().slice(11,19)+"Z",1000);
 // live feed
@@ -439,15 +514,15 @@ let CH=[],ci=0,flip=true,hls=null,tvIsOn=false,lastFlip=0;
 fetch("/tv?t="+T).then(r=>r.json()).then(c=>CH=c);
 function show(){const c=CH[ci];if(!c)return;const b=$("#tvbox");if(hls){hls.destroy();hls=null}b.innerHTML="";
  if(c.kind==="hls"){const v=document.createElement("video");v.muted=true;v.autoplay=true;v.playsInline=true;b.appendChild(v);
-  if(window.Hls&&Hls.isSupported()){hls=new Hls();hls.loadSource(c.src);hls.attachMedia(v)}else v.src=c.src;v.play().catch(()=>{})}
- else if(c.kind==="image"){const im=document.createElement("img");im.src=c.src+(c.src.includes("?")?"&":"?")+"t="+Date.now();b.appendChild(im)}
+  if(window.Hls&&Hls.isSupported()){hls=new Hls({manifestLoadingTimeOut:12000,levelLoadingTimeOut:12000});hls.loadSource(c.src);hls.attachMedia(v);hls.on(Hls.Events.ERROR,(ev,dt)=>{if(dt&&dt.fatal&&tvIsOn)setTimeout(()=>tvNext(1),500)})}else{v.src=c.src;v.addEventListener("error",()=>{if(tvIsOn)setTimeout(()=>tvNext(1),500)})}v.play().catch(()=>{})}
+ else if(c.kind==="image"){const im=document.createElement("img");im.onerror=()=>{if(tvIsOn)setTimeout(()=>tvNext(1),500)};im.src=c.src+(c.src.includes("?")?"&":"?")+"t="+Date.now();b.appendChild(im)}
  else{const f=document.createElement("iframe");f.src=c.src;f.allow="autoplay; encrypted-media";b.appendChild(f)}
  const n=document.createElement("div");n.id="tvname";n.textContent="CH "+(ci+1)+" · "+c.name;b.appendChild(n);
  fetch("/screen?t="+T,{method:"POST",body:JSON.stringify({name:c.name,about:c.about||c.name})});lastFlip=Date.now()}
 function tvOn(){tvIsOn=true;if(!CH.length)return setTimeout(tvOn,500);show()}
 function tvOff(){tvIsOn=false;if(hls){hls.destroy();hls=null}$("#tvbox").innerHTML='<div id="off">TV OFF · say "turn the TV on"</div>';fetch("/screen?t="+T,{method:"POST",body:"{}"})}
 function tvNext(d){if(!tvIsOn)return tvOn();ci=(ci+d+CH.length)%CH.length;show()}
-setInterval(()=>{if(tvIsOn&&flip&&CH.length&&Date.now()-lastFlip>25000)tvNext(1)},1000);
+setInterval(()=>{if(tvIsOn&&flip&&CH.length&&Date.now()-lastFlip>25000){const c=CH[ci];if(c&&(c.kind==="image"||c.kind==="page"))tvNext(1)}},1000);
 // music
 let LIB={stars:[],playlist:[],feed:[]},list=[],mi=0,P=null,ready=false,want=false;
 fetch("/music?t="+T).then(r=>r.json()).then(l=>{LIB=l;src("stars",true)});

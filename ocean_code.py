@@ -43,9 +43,7 @@ Config: ~/.ocean/config.json   Project memory: OCEAN.md   Settings (permissions,
 import argparse
 import atexit
 import base64
-import contextlib
 import difflib
-import io
 import fnmatch
 import glob as _glob
 import hashlib
@@ -55,7 +53,6 @@ import http.client
 import json
 import math
 import os
-import platform
 import random
 import re
 import shutil
@@ -63,7 +60,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -92,22 +88,103 @@ def deck(kind, **d):
             pass
 
 
-VERSION = "4.13.0"
+VERSION = "6.5.8"
 EDITION = "CUSTOMER"
+ENGINE = "ABYSS"      # the deep-reasoning super-agent core of Ocean Code (owner named it 2026-12-12)
 HOME = os.environ.get("OCEAN_HOME") or os.path.expanduser("~/.ocean")   # tests set OCEAN_HOME: they must never touch the real one
 CFG_PATH = os.path.join(HOME, "config.json")
 SESS_DIR = os.path.join(HOME, "sessions")
 MAX_STEPS = 40
 MAX_TOOL_OUT = 8000
 
+# v4.6: pull a NORMALISED error signature out of a tool result, or None if it is not a failure. Line numbers, quoted
+# text and digits are collapsed so "unterminated string literal (line 29)" and "(line 32)" count as the SAME error.
+# This is how the same-error breaker in turn() catches an edit→run→same-SyntaxError→edit loop, where each edit itself
+# SUCCEEDS (so the consecutive-error guard resets) and each has different text (so the repeat guard never fires).
+_ERR_LINE_RE = re.compile(r"(Error|Traceback|Exception|FAILED|Undefined|not found|No such|cannot |syntax)", re.I)
+
+
+def _err_sig(result):
+    if not result:
+        return None
+    low = result.lstrip()
+    if low.startswith("exit 0"):                      # a clean shell run is never an error
+        return None
+    hit = None
+    for ln in result.splitlines():
+        s = ln.strip()
+        if not s or "NOTE FROM OCEAN CODE" in s:
+            continue
+        if re.match(r"^[A-Za-z_.]*(Error|Exception)\b", s):   # a Python "XxxError: msg" line is the best signature
+            hit = s
+        elif hit is None and _ERR_LINE_RE.search(s):
+            hit = s
+    if hit is None and low.upper().startswith("ERROR"):
+        hit = result.strip().splitlines()[0]
+    if not hit:
+        return None
+    sig = re.sub(r"[\"'][^\"']*[\"']", "'X'", hit)    # drop quoted names/paths
+    sig = re.sub(r"0x[0-9a-fA-F]+|\d+", "#", sig)     # drop line numbers / addresses / counts
+    sig = re.sub(r"\s+", " ", sig).strip()
+    return sig[:100] or None
+
+
+# v4.8: root-cause context. When a run fails, pull the file+line the error points at and show the model that exact
+# source window BEFORE its next step — the single biggest reliability edge on a weak model, which otherwise edits blind
+# and loops. Handles Python tracebacks (File "x", line N) and common linter/compiler "path:line:" formats.
+_TRACE_PY = re.compile(r'File "([^"]+)", line (\d+)')
+_TRACE_LINT = re.compile(r'(?m)^\s*([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):(\d+)(?::\d+)?[:\s]')
+
+
+def _trace_context(result, root, window=4):
+    if not result or result.lstrip().startswith("exit 0"):
+        return ""
+    picks = [(p, int(n)) for p, n in _TRACE_PY.findall(result)]
+    picks += [(p, int(n)) for p, n in _TRACE_LINT.findall(result)]
+    chosen = None
+    for path, ln in reversed(picks):                 # the LAST in-project frame is almost always the real cause
+        if path in ("<string>", "<stdin>", "<module>"):
+            continue
+        p = path if os.path.isabs(path) else _p(root, path)
+        if os.path.isfile(p):
+            chosen = (p, ln)
+            break
+    if not chosen:
+        return ""
+    p, ln = chosen
+    try:
+        lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return ""
+    if ln < 1 or ln > len(lines):
+        return ""
+    a, b = max(0, ln - window - 1), min(len(lines), ln + window)
+    snip = "\n".join((">> " if i + 1 == ln else "   ") + f"{i + 1}: {lines[i]}" for i in range(a, b))
+    rel = os.path.relpath(p, root) if os.path.abspath(p).startswith(os.path.abspath(root)) else p
+    return ("\n\nNOTE FROM OCEAN CODE — the error points at " + rel + " line " + str(ln) + ". Here is that exact code "
+            "(>> marks the line). Make ONE small edit to fix THIS, do not rewrite the file:\n" + snip)
+
 # ================================================================ look: the Ocean theme
 if sys.platform == "win32":
     os.system("")                                       # turn on ANSI colours in the Windows console
-    for _s in (sys.stdout, sys.stderr):
-        try:
-            _s.reconfigure(encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
+for _s in (sys.stdout, sys.stderr):
+    try:
+        # v6.2: errors="replace", not the default "strict". A flailing model (the free 550B) sometimes emits a
+        # LONE SURROGATE; printing it crashed the whole CLI with "UnicodeEncodeError: surrogates not allowed"
+        # (12-11 hard crash, exit 1). Replace unencodable chars instead of dying. Applies on every platform now.
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _clean_surrogates(s):
+    """A flailing model sometimes emits a LONE SURROGATE. Left in, it crashes utf-8 encode on the next print, file
+    write (receipts, session JSON) or json.dumps. Replace them so the CLI stays alive on ANY model's output."""
+    if not isinstance(s, str) or not _SURROGATE_RE.search(s):
+        return s
+    return _SURROGATE_RE.sub("�", s)
 TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
 # the Ocean Deep palette (same as the Windows Terminal scheme), 16 colours in console order
@@ -170,18 +247,14 @@ def _theme():
                 t = json.load(f).get("theme")
         except (OSError, ValueError):
             t = None
-    return t if t in ("military", "ocean", "code", "reef", "midnight", "sunrise") else "code"   # owner 12-08 later: "make it look like claude code but ocean code"
-    # 2026-12-10 owner: 3 new palettes added (reef/midnight/sunrise) alongside the original 3
+    return t if t in ("military", "ocean", "code") else "code"   # owner 12-08 later: "make it look like claude code but ocean code"
 
 
 THEME = _theme()
 _PAL = {"ocean": {"brand": "38;5;39", "foam": "38;5;123", "deep": "38;5;25", "gold": "38;5;178", "ok": "38;5;114", "warn": "38;5;221"},
         "military": {"brand": "38;5;106", "foam": "38;5;150", "deep": "38;5;58", "gold": "38;5;214", "ok": "38;5;112",
                      "warn": "38;5;214"},
-        "code": {"brand": "38;5;39", "foam": "38;5;117", "deep": "38;5;240", "gold": "38;5;39", "ok": "38;5;114", "warn": "38;5;221"},
-        "reef": {"brand": "38;5;43", "foam": "38;5;209", "deep": "38;5;30", "gold": "38;5;215", "ok": "38;5;78", "warn": "38;5;203"},
-        "midnight": {"brand": "38;5;99", "foam": "38;5;189", "deep": "38;5;54", "gold": "38;5;226", "ok": "38;5;85", "warn": "38;5;213"},
-        "sunrise": {"brand": "38;5;208", "foam": "38;5;222", "deep": "38;5;95", "gold": "38;5;220", "ok": "38;5;150", "warn": "38;5;203"}}
+        "code": {"brand": "38;5;39", "foam": "38;5;117", "deep": "38;5;240", "gold": "38;5;39", "ok": "38;5;114", "warn": "38;5;221"}}
 PAL = _PAL[THEME]
 OCEAN = lambda s: col(PAL["brand"], s)     # noqa: E731  brand (ocean blue / tactical olive)
 FOAM = lambda s: col(PAL["foam"], s)       # noqa: E731  highlight (cyan / phosphor green)
@@ -195,8 +268,7 @@ GOLD = lambda s: col(PAL["gold"], s)       # noqa: E731
 DOT = ("■" if THEME == "military" else "⏺") if TTY else "*"
 GRAY = lambda s: col("38;5;245", s)     # noqa: E731
 WAVE = "◆" if THEME == "military" else "≋"
-BOX = {"ocean": "╭─╮│╰╯", "military": "┏━┓┃┗┛", "code": "╭─╮│╰╯",
-       "reef": "╭─╮│╰╯", "midnight": "╭─╮│╰╯", "sunrise": "╭─╮│╰╯"}[THEME]
+BOX = {"ocean": "╭─╮│╰╯", "military": "┏━┓┃┗┛", "code": "╭─╮│╰╯"}[THEME]
 BANNER = r"""
    ____                          ______          __
   / __ \_________  ____ _____   / ____/___  ____/ /__
@@ -392,6 +464,20 @@ def next_word():
         return w
 
 
+# ---------------------------------------------------------------- mission sign-off: a short closing line, never the same twice
+_CLOSE_PASS = ("Shipped and proven", "Verified and sealed", "Landed clean", "Done and dusted", "Proven, then put to bed",
+               "Delivered and signed", "Tested green", "Buttoned up")
+_CLOSE_FAIL = ("Not proven yet", "Stopped honest, not verified", "Flagged for another pass", "Held back until it's real",
+               "Left unfinished on purpose")
+_CLOSE_UNCH = ("Handed back for your eyes", "Left for you to check", "Yours to verify", "On your desk")
+
+
+def closing_line(verdict):
+    """One short sign-off that ends in a fresh, never-repeated -ing word (owner: 'the wording at the end, always different')."""
+    lead = random.choice({"PASS": _CLOSE_PASS, "FAIL": _CLOSE_FAIL}.get(verdict, _CLOSE_UNCH))
+    return f"{lead} — {next_word().lower()} toward the next one."
+
+
 def shimmer(text, i):
     """A light band that sweeps across the text, like sun on water."""
     if not TTY:
@@ -425,47 +511,29 @@ _UTF = "utf" in (getattr(sys.stdout, "encoding", "") or "").lower()
 # a star's life: appears, grows, POPS, fades (all single-width characters)
 POP = (["·", "✧", "✦", "✶", "✷", "✺", "*", "˙"] if _UTF else [".", "+", "*", "x", "X", "*", ".", "'"])
 POP_COL = ["38;5;240", "38;5;117", "38;5;231", "38;5;228", "1;38;5;226", "1;38;5;214", "38;5;208", "38;5;240"]
-# 2026-12-10 owner ("always have bubble pops stars waves... mini pixelated animals jumping and swimming"):
-# a few cells pop as a tiny sea-creature doodle instead of a plain star. Same 8-frame cadence as POP so
-# StarField doesn't need its own timing -- just a different glyph/colour table, picked at spawn time.
-CRITTERS = {
-    "fish": (["·", "≺", "≪", "〈", "≪", "≺", "·", " "] if _UTF else [".", "<", "<<", "(", "<<", "<", ".", " "],
-             ["38;5;240", "38;5;45", "38;5;39", "1;38;5;51", "38;5;39", "38;5;45", "38;5;240", "38;5;240"]),
-    "crab": (["·", "x", "X", "✕", "X", "x", "·", " "] if _UTF else [".", "x", "X", "+", "X", "x", ".", " "],
-             ["38;5;240", "38;5;209", "38;5;203", "1;38;5;202", "38;5;203", "38;5;209", "38;5;240", "38;5;240"]),
-    "star": (["·", "⋆", "✢", "✺", "✢", "⋆", "·", " "] if _UTF else [".", "*", "+", "x", "+", "*", ".", " "],
-             ["38;5;240", "38;5;228", "1;38;5;226", "1;38;5;220", "1;38;5;226", "38;5;228", "38;5;240", "38;5;240"]),
-}
-CRITTER_NAMES = list(CRITTERS)
 
 
 class StarField:
-    """Stars that pop around the thinking line (v0.9, owner 12-08: "with stars that pop").
-    2026-12-10 (owner: "mini pixelated animals jumping and swimming"): a fraction of spawns are a tiny
-    critter doodle (fish/crab/star-twinkle) instead of a plain star, same 8-frame cadence either way."""
+    """Stars that pop around the thinking line (v0.9, owner 12-08: "with stars that pop")."""
 
-    def __init__(self, n, rng=random, spawn=0.16, critter_chance=0.25):
-        self.cells, self.rng, self.spawn, self.critter_chance = [-1] * n, rng, spawn, critter_chance
-        self.kind = [None] * n   # None = plain star (POP/POP_COL); else a CRITTERS key
+    def __init__(self, n, rng=random, spawn=0.16):
+        self.cells, self.rng, self.spawn = [-1] * n, rng, spawn
 
     def step(self):
         for k, st in enumerate(self.cells):
             if st >= 0:
-                frames = CRITTERS[self.kind[k]][0] if self.kind[k] else POP
-                self.cells[k] = st + 1 if st + 1 < len(frames) else -1
+                self.cells[k] = st + 1 if st + 1 < len(POP) else -1
             elif self.rng.random() < self.spawn:
                 self.cells[k] = 0
-                self.kind[k] = self.rng.choice(CRITTER_NAMES) if self.rng.random() < self.critter_chance else None
         return self
 
     def render(self, color=True):
         out = []
-        for k, st in enumerate(self.cells):
+        for st in self.cells:
             if st < 0:
                 out.append(" ")
-                continue
-            glyphs, cols = CRITTERS[self.kind[k]] if self.kind[k] else (POP, POP_COL)
-            out.append(f"\033[{cols[st]}m{glyphs[st]}\033[0m" if color else glyphs[st])
+            else:
+                out.append(f"\033[{POP_COL[st]}m{POP[st]}\033[0m" if color else POP[st])
         return "".join(out)
 
 
@@ -792,6 +860,9 @@ def default_cfg():
     return {
         "brain": "cloud",
         "temperature": 0.2,
+        "thrifty": True,                                 # v5.0 cheap-first: in auto, start on the free/local brain and let
+        "receipts": True,                                # the breakers escalate only on a step that fails. Signed task receipt.
+        "creatures": True,                               # v5.0 deck: a living ocean scene (bubbles, fish, a jumping dolphin)
         "browser": {"path": "", "headless": False},      # path "" = find Chrome/Edge; headless True = no window (servers)
         "brains": {
             "free": {"label": "local CPU (not in this edition)", "ctx": 4096, "max_tokens": 900, "paid": False, "host": "",
@@ -826,6 +897,9 @@ def load_cfg():
             cfg[k] = v
     if not cfg["brains"]["max"].get("api_key"):
         cfg["brains"]["max"]["api_key"] = cfg["brains"]["fast"].get("api_key", "")
+    for _cb in ("claude-opus", "claude-sonnet"):                                    # v6.3: the Claude tiers share the one key
+        if _cb in cfg["brains"] and not cfg["brains"][_cb].get("api_key"):
+            cfg["brains"][_cb]["api_key"] = cfg["brains"].get("claude", {}).get("api_key", "")
     if os.environ.get("OCEAN_BASE_URL"):                                            # one explicit endpoint (tests, other servers)
         cfg["brains"]["env"] = {"label": "custom endpoint", "base_url": os.environ["OCEAN_BASE_URL"].rstrip("/"),
                                 "model": os.environ.get("OCEAN_MODEL", "ocean-blue"), "api_key": os.environ.get("OCEAN_API_KEY", ""),
@@ -850,9 +924,26 @@ def save_cfg(cfg):
         pass
 
 
+# ---------- Claude Code sign-in (/login) ----------
+OAUTH_RE = re.compile(r"sk-ant-oat[\w-]+")       # a Claude Code long-lived OAuth token from `claude setup-token`
+
+
+def claude_exe(cfg=None):
+    """The local Claude Code CLI binary, or None."""
+    b = ((cfg or {}).get("brains") or {}).get("claude-code") or {}
+    exe = b.get("bin") or shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+    return exe if (exe and os.path.exists(exe)) else shutil.which("claude")
+
+
 def auto_verify_cmd(root):
     """v0.9: find the project's own tests, so Ocean Code checks its work by itself after every change (no /verify needed).
     Python: tests/ or test_*.py (pytest if installed, else each test file); Node: npm test when package.json has a test script."""
+    # v1.2: never auto-verify the home dir, ~/.ocean, or the filesystem root. A stray tests/ or test_*.py in one of
+    # those would make the self-check run pytest across everything the user owns. A project in a SUBdir of home is
+    # fine; only these exact roots are skipped (use /verify by hand if your project really is one of them).
+    real = os.path.realpath(root)
+    if real in (os.path.realpath(os.path.expanduser("~")), os.path.realpath(HOME)) or os.path.dirname(real) == real:
+        return ""
     try:
         names = os.listdir(root)
     except OSError:
@@ -879,6 +970,23 @@ def auto_verify_cmd(root):
         except (OSError, ValueError):
             pass
     return ""
+
+
+def _init_instruction(root):
+    """The /init prompt. v1.2: never silently clobber an existing OCEAN.md. If one is there, back it up to
+    OCEAN.md.bak and tell the model to refine it in place, keeping anything still accurate."""
+    path = os.path.join(root, "OCEAN.md")
+    if os.path.isfile(path):
+        try:
+            shutil.copy2(path, path + ".bak")   # a safety net in case the rewrite drops something
+        except OSError:
+            pass
+        return ("Read the existing OCEAN.md in the project root, then refine it in place: keep everything still "
+                "accurate (especially the user's own notes), fix what is stale, and fill gaps — what it is, how to "
+                "run it, how to test it, code style, gotchas. Under 50 lines. Do NOT discard existing content or "
+                "replace the file with a blank or generic one. The previous version is saved as OCEAN.md.bak.")
+    return ("Look around this project (list_dir, read the key files) and write OCEAN.md in the project root: "
+            "what it is, how to run it, how to test it, code style, gotchas. Under 50 lines.")
 
 
 def load_settings(root):
@@ -1022,6 +1130,9 @@ class Brains:
         self.last = {}
         self.gpu_s = 0.0
         self.stuck_until = {}
+        self._park_why = {}                        # v6.4: why each brain is parked (for /health)
+        self._health_path = os.path.join(os.path.expanduser("~"), ".ocean", "health.json")
+        self._load_health()                        # v6.4: parks survive restarts, keyed to the brain's current key
         self.warm = ""
         self.active, self.last_call, self.inflight, self._kw = time.time(), 0.0, 0, None   # v0.7 keep-warm
         self.cost_usd = 0.0
@@ -1040,9 +1151,81 @@ class Brains:
             return False
         if b.get("provider") == "anthropic":
             return bool(b.get("api_key") or os.environ.get("ANTHROPIC_API_KEY"))
+        if b.get("provider") == "claudecode":
+            return bool(b.get("bin") or shutil.which("claude") or os.path.exists(os.path.expanduser("~/.local/bin/claude")))
         if b.get("provider") == "oceancloud":
             return bool(b.get("api_key") or os.environ.get("OCEAN_KEY"))
         return bool(b.get("base_url") and b.get("api_key"))
+
+    # v6.4: a persistent, key-aware circuit breaker. A brain that fails is PARKED (skipped) for a time that fits the
+    # failure — a dead key for hours, a rate limit for minutes — and the park is saved to ~/.ocean/health.json so it
+    # survives new launches (a dead or $0 key no longer gets re-hit on every start). Each park is tied to a fingerprint
+    # of the brain's current key/endpoint: drop in a fresh key and the park voids on its own.
+    def _fp(self, name):
+        b = self.cfg["brains"].get(name) or {}
+        env = os.environ.get("ANTHROPIC_API_KEY", "") if b.get("provider") == "anthropic" else ""
+        seed = (b.get("api_key") or "") + "|" + (b.get("base_url") or "") + "|" + env
+        return hashlib.sha256(seed.encode()).hexdigest()[:16]
+
+    def _load_health(self):
+        try:
+            with open(self._health_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        now = time.time()
+        for name, rec in data.items():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                until = float(rec.get("until", 0))
+            except (TypeError, ValueError):
+                continue
+            if until <= now:
+                continue
+            if rec.get("fp") and rec.get("fp") != self._fp(name):   # key changed since the park -> void it
+                continue
+            self.stuck_until[name] = until
+            self._park_why[name] = str(rec.get("why", ""))[:160]
+
+    def _save_health(self):
+        now, out = time.time(), {}
+        for name, until in self.stuck_until.items():
+            if until > now:
+                out[name] = {"until": until, "fp": self._fp(name), "why": self._park_why.get(name, "")}
+        try:
+            os.makedirs(os.path.dirname(self._health_path), exist_ok=True)
+            tmp = self._health_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(out, f)
+            os.replace(tmp, self._health_path)
+        except OSError:
+            pass
+
+    def park(self, name, seconds, why=""):
+        """Skip this brain for `seconds`, persisted and tied to its current key fingerprint."""
+        self.stuck_until[name] = time.time() + float(seconds)
+        self._park_why[name] = str(why)[:160]
+        self._save_health()
+
+    @staticmethod
+    def park_ttl(err):
+        """How long to park a brain, from the error it raised. Stuck GPU / rate limit: minutes. Dead key / no credit:
+        hours. Anything else: a minute, so a one-off blip doesn't lock out a good brain."""
+        if isinstance(err, StuckError):
+            return 600, "stuck GPU"
+        m = str(err).lower()
+        if "out of credit" in m or "credit balance" in m or "out of credits" in m:
+            return 6 * 3600, "no credit"
+        if "refused the key" in m or "refused the api key" in m or "(401)" in m or "401)" in m or "403" in m or "invalid x-api" in m:
+            return 12 * 3600, "bad key"
+        if "404" in m or "no such endpoint" in m:
+            return 3600, "no such endpoint"
+        if "429" in m or "rate limit" in m:
+            return 300, "rate limit"
+        return 60, "error"
 
     def cloud_post(self, ep, path, body, timeout=330):
         """v1.5: one call to the Ocean Code gateway with the license key."""
@@ -1072,13 +1255,13 @@ class Brains:
             return "cloud", self.cfg["brains"]["cloud"], "chosen"
         if want == "auto":
             fg = self.cfg["brains"].get("freegpu")
-            if fg and fg.get("base_url"):                               # v2.0.1: a free Colab/Kaggle GPU you started wins (it's free)
+            if fg and fg.get("base_url") and time.time() > self.stuck_until.get("freegpu", 0):   # v6.4: skip a dead/parked tunnel
                 return "freegpu", fg, "your free GPU"
             rt = self.cfg["brains"].get("router")
-            if rt and rt.get("base_url") and rt.get("api_key"):          # v2.2: a free router you connected (Groq/Gemini/…)
+            if rt and rt.get("base_url") and rt.get("api_key") and time.time() > self.stuck_until.get("router", 0):   # v6.4: skip a parked router
                 return "router", rt, "free router " + str(rt.get("provider_name") or "")
-            if self.ready("claude"):
-                return "claude", self.cfg["brains"]["claude"], "smartest"
+            if self.ready("claude") and not self.cfg.get("thrifty", True):   # v5.0 cheap-first: don't auto-spend on the paid
+                return "claude", self.cfg["brains"]["claude"], "smartest"     # brain; the loop breakers escalate to it on failure
             if self.ready("cloud") and not self.ready("fast"):          # a customer: the cloud is their champion brain
                 return "cloud", self.cfg["brains"]["cloud"], "champion via Ocean Code Cloud"
             if self.ready("max") and self.gpu_state(self.cfg["brains"]["max"], again_s=0) == "ready":
@@ -1112,6 +1295,16 @@ class Brains:
         b = self.cfg["brains"].get(want)
         if not b:
             raise ModelError(f"no brain called {want!r}")
+        if b.get("provider") == "anthropic":                     # v6.3: Claude tiers (claude-opus / claude-sonnet) use the SDK, no base_url
+            if not self.ready(want):
+                raise ModelError(f"the {b.get('label')} brain needs an Anthropic API key: put it in brains.{want}.api_key "
+                                 f"in {CFG_PATH} or set ANTHROPIC_API_KEY (get one at console.anthropic.com)")
+            return want, b, "chosen"
+        if b.get("provider") == "claudecode":                    # v6.5: Opus via the local Claude Code CLI (your subscription, $0)
+            if not self.ready(want):
+                raise ModelError("the Claude Code brain isn't signed in / installed — run /login (opens Claude Code sign-in), "
+                                 "or install the Claude Code CLI; then retry")
+            return want, b, "chosen"
         if not b.get("base_url"):
             raise ModelError(f"the {want} brain has no endpoint yet ({b.get('label')}). Set brains.{want}.base_url in {CFG_PATH}")
         return want, b, "chosen"
@@ -1304,13 +1497,77 @@ class Brains:
                     on_text(note)
         return text, usage, model
 
+    def _chat_claude_code(self, ep, messages, on_text=None, stop=None):
+        """v6.4: the smartest tier for $0 marginal cost — route through the local Claude Code CLI, which answers from
+        your flat Claude Code subscription (not the metered API), so it works even when the API account is at $0.
+        `claude -p` runs as a PURE RESPONDER: its own tools are disabled and its system prompt is replaced with
+        Ocean Code's, so Ocean Code's harness still drives the loop and writes the receipts. Blocking (the whole
+        answer arrives at once, no token streaming). Subject to the subscription's rolling usage limit."""
+        exe = ep.get("bin") or shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+        if not (exe and os.path.exists(exe)):
+            exe = shutil.which("claude")
+        if not exe:
+            raise ModelError("the claude-code brain needs the Claude Code CLI on PATH. Install it, or /brain claude-opus for the API.")
+        system = "\n\n".join(m["content"] for m in messages if m.get("role") == "system" and m.get("content"))
+        convo = [m for m in messages if m.get("role") in ("user", "assistant") and m.get("content")]
+        prompt = "\n\n".join(("User: " if m["role"] == "user" else "Assistant: ") + str(m["content"]) for m in convo) or "Continue."
+        cmd = [exe, "-p", "--output-format", "json", "--model", ep.get("model", "opus"), "--permission-prompts", "none",
+               "--disallowedTools", "Bash", "Edit", "Write", "Read", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch",
+               "Glob", "Grep", "Task", "TodoWrite"]
+        if ep.get("fallback_model"):
+            cmd += ["--fallback-model", ep["fallback_model"]]
+        if system:
+            cmd += ["--system-prompt", system]
+        env = os.environ.copy()
+        # claude-code runs on the flat Claude Code SUBSCRIPTION. A metered ANTHROPIC_API_KEY/AUTH_TOKEN in the env takes
+        # precedence over the claude.ai login and bills (or fails when the API account is out of credit), so drop it here.
+        env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        if ep.get("oauth_token"):                 # v6.5: sign in as the user's own /login token (kept on this machine only)
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = ep["oauth_token"]
+        try:
+            proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=float(ep.get("timeout_s", 900)), env=env)
+        except FileNotFoundError:
+            raise ModelError("could not launch the Claude Code CLI (claude not found)")
+        except subprocess.TimeoutExpired:
+            raise ModelError(f"the Claude Code CLI did not answer in {int(float(ep.get('timeout_s', 900)))}s")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            low = err.lower()
+            if "usage limit" in low or "rate limit" in low or ("limit" in low and "reset" in low):
+                raise ModelError("your Claude Code subscription hit its usage limit (it resets on a rolling window)")
+            if any(w in low for w in ("not authenticated", "please run /login", "expired", "credential", "logged out")):
+                raise ModelError("the Claude Code brain isn't signed in — run /login (opens Claude Code sign-in), then retry")
+            raise ModelError(f"the Claude Code CLI failed (exit {proc.returncode}): {err[:300] or 'no output'}")
+        out = (proc.stdout or "").strip()
+        try:
+            d = json.loads(out)
+        except ValueError:
+            if on_text and out:
+                on_text(out)
+            return out, {}, "claude-code"
+        if d.get("is_error"):
+            raise ModelError("Claude Code: " + str(d.get("result") or d.get("error") or "error")[:300])
+        text = str(d.get("result") or "")
+        u = d.get("usage") or {}
+        usage = {"prompt_tokens": (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+                 + (u.get("cache_creation_input_tokens") or 0), "completion_tokens": u.get("output_tokens") or 0}
+        model = "claude-code:" + str(next(iter(d.get("modelUsage") or {}), ep.get("model", "opus")))
+        # Subscription usage is flat-fee: total_cost_usd is the list-price EQUIVALENT (costBasis "list"), not a charge —
+        # deliberately NOT added to self.cost_usd, so the session cost meter stays honest about real dollars spent.
+        if on_text and text:
+            on_text(text)
+        return text, usage, model
+
     def chat(self, ep, messages, on_text=None, on_wait=None, stop=None, extra=None):
         """Every model call goes through here: counts calls in flight so keep_warm never pings during a real answer."""
         self.inflight = getattr(self, "inflight", 0) + 1
         self.last_call = time.time()
         try:
-            return (self._chat(ep, messages, on_text, on_wait, stop, extra) if extra
-                    else self._chat(ep, messages, on_text, on_wait, stop))
+            text, usage, brain = (self._chat(ep, messages, on_text, on_wait, stop, extra) if extra
+                                  else self._chat(ep, messages, on_text, on_wait, stop))
+            return _clean_surrogates(text), usage, brain   # v6.2: a lone surrogate must not reach prints, file writes or JSON
         finally:
             self.inflight -= 1
             self.last_call = time.time()
@@ -1336,7 +1593,7 @@ class Brains:
             if on_text and text:
                 on_text(text)
             return text, d.get("usage") or {}, "cloud:" + str(d.get("brain") or "")
-        if ep.get("provider") == "anthropic" or not ep.get("structured", self.cfg.get("structured", True)) \
+        if ep.get("provider") in ("anthropic", "claudecode") or not ep.get("structured", self.cfg.get("structured", True)) \
                 or (ep.get("label") or "") in self.no_struct:
             return self.chat(ep, messages, on_text, on_wait, stop)
         # Discipline the schema itself (12-08 live: Blue-5 picked "final" at once and claimed a fix it never made):
@@ -1393,6 +1650,8 @@ class Brains:
     def _chat(self, ep, messages, on_text=None, on_wait=None, stop=None, extra=None):
         if ep.get("provider") == "anthropic":
             return self._chat_anthropic(ep, messages, on_text, stop)
+        if ep.get("provider") == "claudecode":
+            return self._chat_claude_code(ep, messages, on_text, stop)
         if ep.get("provider") == "oceancloud":            # v1.5 plain completions (summaries, council) through the gateway
             d = self.cloud_post(ep, "/chat", {"messages": messages, "max_tokens": ep.get("max_tokens", 600)})
             if on_text and d.get("text"):
@@ -1420,7 +1679,9 @@ class Brains:
                                     "Top up RunPod, or /brain free / /gpu <url> to use a free GPU." if ep.get("paid") else
                                     "(the server is overloaded or the brain is busy with other work)"))
             except (OSError, http.client.HTTPException) as e:
-                retry, err = True, repr(e)
+                # v6.4: a refused connection or an unknown host means the endpoint is down or gone — fail fast instead
+                # of knocking for retry_s as if a GPU were waking. Other transient OSErrors (reset mid-stream) retry.
+                retry, err = not isinstance(e, (ConnectionRefusedError, socket.gaierror)), repr(e)
             else:
                 if r.status >= 400:
                     detail = r.read().decode(errors="replace")[:300]
@@ -1579,6 +1840,156 @@ def py3_fix(command):
     if sys.platform == "win32" or shutil.which("python") or not shutil.which("python3"):
         return command
     return re.sub(r"(^|[;&|(]\s*|\s&&\s*)python(\s)", r"\1python3\2", command)
+
+
+# v5.6: the ssh-quoting dead end. In the 12-09 transcripts the weak model tried to write a REMOTE file by piping a
+# heredoc / base64 / python -c through `ssh "..."`, mangled the nested quotes, and looped for hundreds of thousands of
+# tokens. The reliable method it never finds on its own: write the file LOCALLY, then scp it. Steer there on the failure.
+_SSH_WRITE_RE = re.compile(r"<<|base64|python3?\s+-c|cat\s*>|tee\b|printf\b")
+_SHELL_FAIL_RE = re.compile(r"(?i)syntax error|unexpected token|unterminated|here-?doc|command not found|no such file|"
+                            r"SyntaxError|cannot access|not valid JSON|EOF")
+
+
+def _ssh_write_hint(cmd, result):
+    """-> a one-line steer when a bash command tried to write a remote file through ssh quoting and it failed; else ''."""
+    if "ssh " in (cmd or "") and _SSH_WRITE_RE.search(cmd or "") and _SHELL_FAIL_RE.search(result or ""):
+        return ("\n\nNOTE FROM OCEAN CODE: writing a remote file by piping a heredoc / base64 / python -c through ssh "
+                "keeps breaking on shell quoting — this is a known dead end that loops. Do it the reliable way instead: "
+                "(1) write_file the FULL content to a LOCAL file, e.g. /tmp/ocean_upload ; then (2) bash:  scp "
+                "/tmp/ocean_upload <host>:<remote/path> . Never heredoc file contents through ssh.")
+    return ""
+
+
+# v6.1 LOCAL big-write breaker. 12-11 free-550B disaster: write_file refused the oversized writes (v4.0 guard), so the
+# model ROUTED AROUND it with raw bash `cat > FILE << 'EOF1234567890EOF...'` heredocs — absurd ~500-char repeated
+# delimiters, cut off mid-heredoc at the output limit, so the file was NEVER created (wc -l: no such file). 533k tokens,
+# 42 signatures, "Done not verified". Close the hole the same way write_file is guarded: refuse a LOCAL heredoc/tee
+# big-write BEFORE it runs and steer to write_file append-chunking. (ssh remote writes stay with _ssh_write_hint -> scp.)
+_HEREDOC_DELIM_RE = re.compile(r"<<-?\s*([\"']?)([A-Za-z0-9_]+)\1")
+
+
+def _absurd_delim(cmd):
+    """A heredoc delimiter that is very long or a short unit repeated (EOF123EOF123EOF123...) = a flailing model."""
+    for m in _HEREDOC_DELIM_RE.finditer(cmd or ""):
+        d = m.group(2)
+        if len(d) > 24 or re.search(r"(.{2,8})\1{2,}", d):
+            return True
+    return False
+
+
+def _local_bash_write_hint(cmd):
+    """-> an ERROR refusal steer when a bash command writes a LOCAL file via a big or malformed heredoc/tee (truncates
+    at the output limit and loops); else ''. ssh remote writes are handled by _ssh_write_hint."""
+    c = cmd or ""
+    if "ssh " in c or "<<" not in c:
+        return ""
+    heredoc_write = bool(re.search(r"(?:^|[|&;\n])\s*(?:cat|tee)\b[^\n|]*>>?", c)) or _HEREDOC_DELIM_RE.search(c)
+    big = len(c) > 6000 or c.count("\n") > 130
+    if heredoc_write and (_absurd_delim(c) or big):
+        return ("ERROR: do NOT write files with a bash heredoc (cat > FILE << EOF ...) — a large or malformed heredoc "
+                "gets cut off at the output limit and the file is never written (this caused a 500k-token loop). Use the "
+                "write_file tool instead: write_file the first ~100 lines, then write_file with \"append\": true for each "
+                "remaining chunk. One small write at a time.")
+    return ""
+
+
+# v5.7 REFLEX MEMORY — the CLI learns its own fixes. When a tool fails with error signature S and a later step gets past
+# it, record "S -> what worked". Next time S appears (even in another session), surface that fix automatically. The agent
+# accumulates its own breakers instead of waiting for one to be hand-coded. Stored signed in ~/.ocean/fixes.jsonl.
+FIX_MAX = 300
+
+
+def _fix_path():
+    return os.path.join(HOME, "fixes.jsonl")
+
+
+def fix_record(sig, fix):
+    """Remember that error signature `sig` was gotten past by doing `fix`. Dedups by sig, counts repeats, bounded file."""
+    if not sig or not fix:
+        return
+    rows, found, p = [], False, _fix_path()
+    try:
+        if os.path.isfile(p):
+            for ln in open(p, encoding="utf-8"):
+                try:
+                    d = json.loads(ln)
+                except ValueError:
+                    continue
+                if d.get("sig") == sig:
+                    d["fix"], d["n"], d["t"], found = fix, int(d.get("n", 1)) + 1, int(time.time()), True
+                rows.append(d)
+    except OSError:
+        return
+    if not found:
+        rows.append({"sig": sig, "fix": fix, "n": 1, "t": int(time.time())})
+    rows = rows[-FIX_MAX:]
+    try:
+        os.makedirs(HOME, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            for d in rows:
+                f.write(json.dumps(d) + "\n")
+    except OSError:
+        pass
+
+
+def fix_recall(sig):
+    """-> the most-repeated remembered fix for this exact error signature, or ''."""
+    if not sig:
+        return ""
+    best, bn, p = "", 0, _fix_path()
+    try:
+        if not os.path.isfile(p):
+            return ""
+        for ln in open(p, encoding="utf-8"):
+            try:
+                d = json.loads(ln)
+            except ValueError:
+                continue
+            if d.get("sig") == sig and int(d.get("n", 1)) >= bn:
+                best, bn = d.get("fix", ""), int(d.get("n", 1))
+    except OSError:
+        return ""
+    return best
+
+
+def fix_all():
+    """-> all remembered reflexes, most-repeated first, for the /reflexes view."""
+    rows, p = [], _fix_path()
+    try:
+        if os.path.isfile(p):
+            for ln in open(p, encoding="utf-8"):
+                try:
+                    rows.append(json.loads(ln))
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return sorted(rows, key=lambda d: -int(d.get("n", 1)))
+
+
+def fix_forget(sig):
+    """Drop one reflex by its signature. -> True if something was removed."""
+    p, kept, removed = _fix_path(), [], False
+    try:
+        if not os.path.isfile(p):
+            return False
+        for ln in open(p, encoding="utf-8"):
+            try:
+                d = json.loads(ln)
+            except ValueError:
+                continue
+            if d.get("sig") == sig:
+                removed = True
+            else:
+                kept.append(d)
+        with open(p, "w", encoding="utf-8") as f:
+            for d in kept:
+                f.write(json.dumps(d) + "\n")
+    except OSError:
+        return False
+    return removed
+
+
 EDITS = {"write_file", "edit_file"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", "dist", "build", ".ocean"}
 
@@ -1587,7 +1998,32 @@ def _p(root, path):
     return os.path.realpath(os.path.join(root, os.path.expanduser(str(path))))
 
 
+# v5.8: local-vs-remote confusion. On Windows the model sometimes read_file/edit_file a REMOTE unix path (e.g. /srv/x),
+# which _p maps to C:\srv\x and fails with a baffling FileNotFoundError, then it loops. Catch the remote-looking path
+# and hand it the real method (ssh to read, write-local + scp to change) instead of a confusing local error.
+_REMOTE_ROOT_RE = re.compile(r"^/(root|etc|var|usr|opt|srv|home|boot|lib|sys|proc)(/|$)")
+
+
+def _remote_path_hint(path):
+    """-> an ERROR steer when `path` is clearly on a remote machine (a unix system path that doesn't exist on this
+    Windows box); else ''. Only fires on Windows, so a real Linux host keeps using its own /root etc. normally."""
+    if os.name != "nt":
+        return ""
+    p = str(path or "")
+    norm = re.sub(r"^[A-Za-z]:[\\/]", "/", p.replace("\\", "/"))
+    if _REMOTE_ROOT_RE.match(norm) and not os.path.exists(p):
+        return ("ERROR: " + p + " is a path on a REMOTE machine. Ocean Code's read_file / edit_file / write_file tools "
+                "only see the LOCAL machine (this is Windows — that path does not exist here), which is why it errors. To "
+                "work with a remote file: READ it with  bash: ssh <host> 'cat " + p + "'  — to CHANGE it, write the full "
+                "content to a LOCAL file with write_file, then  bash: scp <localfile> <host>:" + p + "  . Do NOT use "
+                "read_file/edit_file on remote paths.")
+    return ""
+
+
 def t_read_file(root, a, s=None):
+    _rh = _remote_path_hint(a.get("path"))
+    if _rh:
+        return _rh
     p = _p(root, a["path"])
     with open(p, encoding="utf-8", errors="replace") as f:
         lines = f.read().splitlines()
@@ -1666,6 +2102,9 @@ def flattened_code(path, content):
 
 
 def t_write_file(root, a, s=None):
+    _rh = _remote_path_hint(a.get("path"))
+    if _rh:
+        return _rh
     p = _p(root, a["path"])
     content = a["content"]
     if "\\n" in content and "\n" not in content:                  # double-escaped by the model: one long line of \n
@@ -1700,10 +2139,17 @@ def trim_overlap(new, after):
 
 
 def t_edit_file(root, a, s=None):
+    _rh = _remote_path_hint(a.get("path"))
+    if _rh:
+        return _rh
     p = _p(root, a["path"])
     with open(p, encoding="utf-8", newline="") as f:
         txt = f.read()
     old, new = a["old"], a["new"]
+    if old == new:                                                # v5.9: a no-op edit reported success -> the model thought it
+        return ("ERROR: that edit changes nothing — the old text and the new text are IDENTICAL, so the file is unchanged "  # fixed the bug and looped (12-09: ~1M tokens on test_arena.py). Make `new` actually DIFFERENT from `old`.
+                "and the error you saw is STILL there. Read the exact failing line(s) and make `new` actually different "
+                "from `old` (fix the real problem), or you are editing the wrong file or the wrong lines.")
     if flattened_code(a["path"], new):                            # v3.8: don't apply an edit whose new text lost its newlines
         return FLAT_STEER
     # v1.7 (acceptance job 1, 12-08): Blue-5 put the WHOLE file into `new` with a small `old`, so the file ended up twice.
@@ -1750,6 +2196,14 @@ def t_edit_file(root, a, s=None):
                     break
         return "ERROR: old text not found. Read the file again and copy the text exactly (whitespace too)." + near
     if n > 1 and not a.get("all"):
+        # v4.2 technique: a ONE-LINE token of real length that appears a handful of times is almost always a rename
+        # (e.g. CHAIN_FILE -> PROOF_CHAIN_FILE — the exact thing that looped for 4M tokens). Weak models burn forever
+        # trying to make the match unique; instead apply it to every occurrence and SAY SO. Guarded to stay safe:
+        # single line, >=4 chars (so short common tokens like "a=1" or "i" still ask), and not a runaway count.
+        if "\n" not in old and len(old.strip()) >= 4 and n <= 30:
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                f.write(txt.replace(old, new))
+            return f"edited {a['path']} — applied to all {n} occurrences (one-line rename; pass a longer `old` to target just one)"
         return f"ERROR: old text appears {n} times. Include more surrounding lines so it is unique, or pass \"all\": true."
     if not a.get("all"):
         i = txt.find(old)
@@ -1791,6 +2245,9 @@ def t_bash(root, a, s=None):
     command = win_paths(a["command"]) if "bash" in str(name).lower() or "sh" == str(name) else a["command"]
     command = py3_fix(command)
     command = grep_fix(command)
+    _bw = _local_bash_write_hint(command)                         # v6.1: refuse local big/absurd heredoc writes (loop magnet)
+    if _bw:
+        return _bw
     try:
         r = subprocess.run(cmd + [command], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=int(a.get("timeout") or 120))
@@ -2195,51 +2652,6 @@ def find_skills(root):
     return out
 
 
-def skill_install(repo_spec):
-    """ocean skill install OWNER/REPO (or a full github.com URL) -- owner 2026-12-10, "formalize skills as
-    installable packages... versioned with metadata, badge". Clones the repo, requires a SKILL.md with
-    name+description at the root (the same format `find_skills` already reads), records the source repo
-    and commit sha as provenance, installs to ~/.ocean/skills/<name>. Rejects anything that doesn't look
-    like a real skill rather than silently installing garbage."""
-    m = re.match(r"(?:https?://github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", repo_spec.strip())
-    if not m:
-        return None, f"not a recognizable GitHub repo: {repo_spec!r}  (use owner/repo or a github.com URL)"
-    owner, name = m.group(1), m.group(2)
-    tmp = tempfile.mkdtemp(prefix="ocean_skill_")
-    try:
-        url = f"https://github.com/{owner}/{name}.git"
-        r = subprocess.run(["git", "clone", "--depth", "1", url, tmp], capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            return None, f"git clone failed: {r.stderr.strip()[:300]}"
-        skill_md = os.path.join(tmp, "SKILL.md")
-        if not os.path.isfile(skill_md):
-            return None, "no SKILL.md at the repo root"
-        txt = open(skill_md, encoding="utf-8", errors="replace").read()
-        mm = re.match(r"---\s*\n(.*?)\n---", txt, re.S)
-        meta = {}
-        if mm:
-            for ln in mm.group(1).splitlines():
-                if ":" in ln:
-                    k, v = ln.split(":", 1)
-                    meta[k.strip()] = v.strip().strip('"')
-        skill_name = meta.get("name")
-        if not skill_name:
-            return None, "SKILL.md has no 'name' in its frontmatter"
-        if not meta.get("description"):
-            return None, "SKILL.md has no 'description' in its frontmatter"
-        r2 = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tmp, capture_output=True, text=True)
-        sha = r2.stdout.strip() if r2.returncode == 0 else "unknown"
-        dest = os.path.join(HOME, "skills", skill_name)
-        if os.path.isdir(dest):
-            shutil.rmtree(dest)
-        shutil.copytree(tmp, dest, ignore=shutil.ignore_patterns(".git"))
-        with open(os.path.join(dest, ".ocean_skill_meta.json"), "w", encoding="utf-8") as f:
-            json.dump({"source": f"github.com/{owner}/{name}", "sha": sha, "installed_at": time.time()}, f, indent=1)
-        return (skill_name, meta.get("description", ""), sha), None
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
 def t_read_skill(root, a, s=None):
     sk = find_skills(root).get(a["name"])
     if not sk:
@@ -2260,6 +2672,12 @@ try:   # v1.1 PREMIUM: the tools cloned from Claude Code (web_search, multi_edit
 except ImportError:   # pragma: no cover - ocean_tools.py missing next to this file
     OT = None
     HUDM = None
+try:   # v6.3 ABYSS: the owner's own Omega lab, imported as one discoverable read-only `omega` tool
+    import ocean_mytools as MT
+    TOOLS.update(MT.TOOLS)
+    READ_ONLY |= MT.READ_ONLY
+except ImportError:   # pragma: no cover - ocean_mytools.py missing next to this file
+    MT = None
 CUR_SESSION = None
 
 TOOLS_DOC = """TOOLS. To use one, reply with ONE block like this and stop:
@@ -2276,6 +2694,7 @@ mcp {"server"?,"tool"?,"args"?} the operator's MCP servers (no server = list; no
 browser {"action":"open","url"} opens YOUR OWN browser window (the user watches it) and returns the page text plus numbered
 things to click | {"action":"click","n":3} | {"action":"type","n":2,"text":"...","enter":true} | "read" | "back" | "screenshot"
 Use browser for pages that need clicking, typing or JavaScript; web_fetch is quicker for just reading one page.
+omega {"name"?} the owner's own Omega lab: no name lists his tools; name runs it (gpu, swarm, fleet, brains, wink, jobs, relaunch). Read-only.
 RULES: code in your reply changes nothing; only tool blocks act. Never write "TOOL RESULT" yourself. Read a file before
 editing it. Never claim something works until a bash result shows it. One tool per reply."""
 
@@ -2286,36 +2705,6 @@ BASH_RE = re.compile(r"```(?:bash|sh|shell|console)\s*\n(.*?)\n\s*```", re.S)
 FAKE_RESULT = re.compile(r"\n?\s*TOOL RESULT")
 
 
-def _repair_truncated_json(s):
-    """12-10 fix: the model's response got cut off mid-value (e.g. mid write_file content string).
-    Close whatever string/bracket is still open and try again, so a truncated write_file call is
-    salvaged (with whatever content arrived) instead of discarded wholesale."""
-    in_str, esc, stack = False, False, []
-    for ch in s:
-        if esc:
-            esc = False
-            continue
-        if ch == "\\":
-            esc = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-            continue
-        if in_str:
-            continue
-        if ch in "{[":
-            stack.append(ch)
-        elif ch in "}]" and stack:
-            stack.pop()
-    t = s + ('"' if in_str else "")
-    while stack:
-        t += "}" if stack.pop() == "{" else "]"
-    try:
-        return json.loads(t)
-    except ValueError:
-        return None
-
-
 def first_json_obj(s):
     dec = json.JSONDecoder()
     for i, ch in enumerate(s):
@@ -2324,9 +2713,6 @@ def first_json_obj(s):
                 obj, _ = dec.raw_decode(s[i:])
                 return obj, i
             except ValueError:
-                repaired = _repair_truncated_json(s[i:])
-                if isinstance(repaired, dict):
-                    return repaired, i
                 continue
     return None
 
@@ -2484,6 +2870,68 @@ def show_diff(path, old, new):
         print("    " + (GREEN(ln) if ln.startswith("+") and not ln.startswith("+++") else RED(ln) if ln.startswith("-") and not ln.startswith("---") else DIM(ln)))
     if len(lines) > 60:
         print(DIM(f"    ... {len(lines) - 60} more diff lines"))
+
+
+# ---- v6.3 ABYSS: copyable code boxes (owner 2026-12-12) --------------------------------------------------------
+_LAST_COPY = {"code": "", "path": "", "full": ""}   # the most recent code box, for /copy and /expand
+
+
+def osc52_copy(text):
+    """Put `text` on the user's clipboard with the OSC 52 terminal escape — works locally and over SSH, needs no
+    external tool. Returns True if the escape was written. Capped so a huge file can't flood the terminal."""
+    if not TTY or not text:
+        return False
+    try:
+        import base64
+        b64 = base64.b64encode(text[:100000].encode("utf-8", "replace")).decode("ascii")
+        sys.stdout.write("\033]52;c;" + b64 + "\a")
+        sys.stdout.flush()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def code_box(path, code, action="edit", lang="", full=None):
+    """Render a code change as its own labeled, selection-friendly box (owner 2026-12-12: 'each spot that has code
+    should be in a separate box thats easily copyable or extendable to see the whole code'). The body carries NO
+    +/- or line-number prefixes, so a mouse drag selects clean, paste-ready code; /copy puts it on the clipboard
+    and /expand shows the whole file. Secrets are masked upstream before anything reaches here."""
+    code = (code or "").rstrip("\n")
+    _LAST_COPY.update(code=code, path=str(path or ""), full=(full if full is not None else code))
+    body = code.splitlines() or [""]
+    w = min(ui_width() - 2, 100)
+    head = f"{action} · {path}" + (f"  ({lang})" if lang else "")
+    print("  " + DEEP("┌─ ") + BOLD(OCEAN(head[:w - 10])) + DEEP(" " + "─" * max(0, w - len(head) - 6)))
+    for ln in body[:40]:
+        print("  " + DEEP("│ ") + FOAM(ln[:w - 4]))
+    more = len(body) - 40
+    if more > 0:
+        print("  " + DEEP("│ ") + DIM(f"… {more} more line{'s' * (more != 1)} — /expand for the whole file"))
+    has_full = full is not None and len(full or "") > len(code)
+    hint = "/copy puts this on your clipboard" + ("  ·  /expand for the full file" if has_full else "")
+    print("  " + DEEP("└─ ") + DIM(hint) + DEEP(" " + "─" * max(0, w - len(hint) - 6)))
+
+
+def copy_cmd(s, arg):
+    code = _LAST_COPY.get("code") or ""
+    if not code:
+        print(GRAY("  nothing to copy yet — make or view a code change first"))
+        return
+    if osc52_copy(code):
+        n = len(code.splitlines())
+        print(OCEAN(DOT) + " " + BOLD("Copied") + GRAY(f"  {n} line{'s' * (n != 1)} from {_LAST_COPY.get('path') or 'the last change'} → your clipboard"))
+    else:
+        print(GRAY("  your terminal didn't take the clipboard escape; select the box text to copy it by hand"))
+
+
+def expand_cmd(s, arg):
+    full = _LAST_COPY.get("full") or _LAST_COPY.get("code") or ""
+    if not full:
+        print(GRAY("  nothing to expand yet"))
+        return
+    print(OCEAN(DOT) + " " + BOLD("Full file") + GRAY("  " + (_LAST_COPY.get("path") or "")))
+    for ln in full.splitlines():
+        print("  " + DEEP("│ ") + FOAM(ln[:ui_width() - 4]))
 
 
 def rule_match(rules, name, args):
@@ -2868,29 +3316,19 @@ class Session:
         factor = float(self.cfg.get("ctx_factor", 1.6)) if ctx >= 12000 else 3.0
         return max(4000, int((ctx - int(ep.get("max_tokens", 1024))) * factor))
 
-    def _harvest_before_drop(self):
-        """2026-12-10 (owner: "drop old turn unless we can actively learn from them"): fit() is about to pop
-        msgs[1] for good. If msgs[1]/msgs[2] is a (user, assistant) pair where the assistant made a tool call
-        that didn't error, record it as a lesson before it's gone -- same learn_record() the mission-end path
-        already uses, just triggered by context pressure instead of a finished mission. Never raises: learning
-        from a dropped turn must never be the reason a long session breaks."""
-        if len(self.msgs) < 3:
-            return
-        u, a = self.msgs[1], self.msgs[2]
-        if u.get("role") != "user" or a.get("role") != "assistant":
-            return
-        try:
-            call, _ = parse_tool(a.get("content", ""))
-            if not call or "error" in call:
-                return
-            key, _, _ = self.brains.resolve(self.brain)
-            learn_record([u, a], key, self.brains.last.get("label") or self.brain, source="auto_compact")
-        except Exception:  # noqa: BLE001
-            pass
-
     def fit(self, ep):
         """Squeeze the conversation into the brain's window: shorten old tool results first, then drop the oldest turns."""
         lim = self.budget(ep)
+        # v4.2: collapse repeated IDENTICAL tool results. A weak model drowns re-reading the same output — the 12-09 loop
+        # fed back the same pytest dump 20+ times. Keep the newest copy in full; stub the earlier duplicates.
+        last = {}
+        for i, m in enumerate(self.msgs):
+            if m["role"] == "user" and m["content"].startswith("TOOL RESULT") and len(m["content"]) > 200:
+                last[m["content"]] = i
+        for i, m in enumerate(self.msgs[:-1]):                             # never touch the final message
+            if (m["role"] == "user" and m["content"].startswith("TOOL RESULT") and len(m["content"]) > 200
+                    and last.get(m["content"], i) != i):
+                m["content"] = "TOOL RESULT:\n(identical to a later result — collapsed to save the model's attention)"
         size = lambda: sum(len(m["content"]) for m in self.msgs)          # noqa: E731
         for m in self.msgs[1:-4]:
             if size() <= lim:
@@ -2898,7 +3336,6 @@ class Session:
             if m["role"] == "user" and m["content"].startswith("TOOL RESULT") and len(m["content"]) > 300:
                 m["content"] = m["content"][:240] + "\n... (older output trimmed)"
         while size() > lim and len(self.msgs) > 3:
-            self._harvest_before_drop()
             self.msgs.pop(1)
         if size() > lim:                                                   # one huge message: cut its middle
             m = self.msgs[-1]
@@ -2966,9 +3403,24 @@ class Session:
             raise res["e"]
         return res["v"]
 
-    def turn(self, user_text):
-        self._seen, self._last_result = {}, {}         # v1.3 loop guard: per task
-        self._writes = {}                                # v3.0: write-count per path, to break rewrite loops
+    def turn(self, user_text, carry=False):
+        # v4.7: a /continue, a typed "continue", or a super_turn self-check fix-round continues the SAME task, so the loop
+        # guards must SURVIVE it. The 12-09 f-string loop ran ~20 steps because each self-check started a fresh turn() and
+        # reset every counter. carry=True (or a prompt that begins "continue") keeps the guards; a new task clears them.
+        carry = carry or user_text.strip().lower().startswith("continue")
+        self._no_answer = False                           # v6.4: set True only if NO brain could answer this turn
+        if not carry:
+            self._seen, self._last_result = {}, {}       # v1.3 loop guard: per task
+            self._writes = {}                            # v3.0: write-count per path, to break rewrite loops
+            self._read = set()                           # v4.3: files read this task, for the read-before-edit guard
+            self._fails_carry, self._errsigs_carry = 0, {}
+            self._broke = False                          # v5.1: a per-turn breaker fired -> super_turn won't relaunch a fix-round
+            self._truncs_carry = 0                       # v5.5: replies cut off mid-write, carried across fix-rounds
+            self._pend_sig = ""                          # v5.7 reflex memory: the error we're currently trying to get past
+        for _a, _d in (("_seen", {}), ("_last_result", {}), ("_writes", {}), ("_read", set()),
+                       ("_fails_carry", 0), ("_errsigs_carry", {}), ("_truncs_carry", 0)):
+            if not hasattr(self, _a):                    # first turn of the session: make sure the guard state exists
+                setattr(self, _a, _d)
         self._warned_cold = False                        # v2.0.1: the cold-GPU notice, once per task
         tok0 = self.tokens["in"] + self.tokens["out"]    # v3.0: per-turn token budget, to stop runaway burn
         hint, ids = recall(user_text) if self.recall_on else ("", [])
@@ -2982,6 +3434,9 @@ class Session:
         acted, nudges, final, last_sig, repeats, edited, warned, verified = False, 0, "", None, 0, False, 0, False
         checks, check_ok = 0, False
         handed, proof_asked = False, False
+        fails = self._fails_carry                        # v3.x consecutive-error + v4.6 same-error breakers, carried across
+        errsigs = dict(self._errsigs_carry)              # a /continue and super_turn fix-rounds (v4.7) so loops can't reset
+        truncs = self._truncs_carry                      # v5.5: cut-off-mid-write count, carried across fix-rounds
         t_turn = time.time()
         key = ep = None
         step = 0
@@ -3078,15 +3533,19 @@ class Session:
                 text, usage, brain_name = self._call_brain(ep, key, sp, on_text)
             except ModelError as e:
                 sp.stop()
-                # auto mode: a stuck GPU, or Claude out of credit / key refused / down -> skip that brain for 10 minutes
-                if self.brain == "auto" and key != "free" and (isinstance(e, StuckError) or key == "claude"):
-                    self.brains.stuck_until[key] = time.time() + 600
-                    nxt = "the Ocean Blue GPU brain" if key == "claude" and self.brains.ready("fast") else "the free CPU brain"
+                # v6.4 auto mode: any non-free brain that fails — a stuck GPU, a dead/revoked key, $0 credit, a dropped
+                # router or tunnel — is PARKED (persisted, key-fingerprinted) for a span that fits the failure, and auto
+                # falls over to the next brain. A fresh key voids the park. (Was a flat 600s, in memory, Claude-only.)
+                if self.brain == "auto" and key not in (None, "free"):
+                    secs, why = self.brains.park_ttl(e)
+                    self.brains.park(key, secs, why=str(e))
                     speed_save({key: {"ok": False, "why": str(e)[:160], "t": time.time()}})
-                    self.say(YEL(f"\n  {e}. Switching to {nxt} for 10 minutes."))
+                    span = (f"{secs // 3600}h" if secs >= 3600 else (f"{secs // 60} min" if secs >= 60 else f"{secs}s"))
+                    self.say(YEL(f"\n  {e}. Parked {key} ({why}) for {span}; falling back to another brain."))
                     key = None
                     step -= 1
                     continue
+                self._no_answer = True                    # v6.4: gave up — no brain produced an answer this turn
                 if not isinstance(e, StuckError):
                     self.say(RED(f"\n  model error: {e}"))
                     if len(trace) == 1:
@@ -3098,6 +3557,7 @@ class Session:
                 return ""
             except ModelError as e:
                 sp.stop()
+                self._no_answer = True                    # v6.4
                 self.say(RED(f"\n  model error: {e}"))
                 if len(trace) == 1:
                     self.msgs.pop()
@@ -3122,13 +3582,39 @@ class Session:
             # v3.0 token budget: stop a runaway task instead of burning tokens (the 12-08 install loop hit ~600k)
             # v3.7 (owner: "when it learns it earns tokens"): the budget GROWS with how much Ocean Code has learned —
             # every verified lesson adds headroom, so a well-taught agent is trusted with longer missions.
-            cap = int(self.cfg.get("turn_token_cap", 140000)) + int(_INFRA.get("lessons_learned", 0)) * 4000
+            # v6.2: the learned-headroom bonus is now BOUNDED. Uncapped (lessons × 4000) the ceiling reached 748k on this
+            # box, which let a flailing model burn ~800k before this guard ever fired (the 550B heredoc loop, 12-11). The
+            # CLI's intelligence must hold for ANY model, so keep the earn-by-learning idea but never let the ceiling run
+            # away from the breaker's job. turn_token_ceiling overrides the hard cap for a deliberately long mission.
+            base = int(self.cfg.get("turn_token_cap", 140000))
+            ceil = int(self.cfg.get("turn_token_ceiling", 300000))
+            cap = min(base + int(_INFRA.get("lessons_learned", 0)) * 1000, ceil)
             if cap and (self.tokens["in"] + self.tokens["out"] - tok0) > cap and not self.depth:
                 self.say(YEL(f"\n  ⚠ stopped: this task used over {cap:,} tokens without finishing. It's likely stuck. "
                              "Try a smaller step, /clear to reset, or a stronger brain. Nothing was left half-written that a rerun can't redo."))
                 warned = 99
                 final = text
                 break
+            # v5.5: the reply was cut off at the output limit (finish_reason 'length') while writing a file. The partial
+            # write would not parse or would corrupt the file; the 12-09 "wink orchestrator" loop re-sent a ~90k-token
+            # whole-file write three times. Steer to small-parts writing, and after 3 cut-offs (carried across fix-rounds)
+            # trip the mission breaker so super_turn stops instead of relaunching the same giant write.
+            if usage.get("finish_reason") == "length" and ("write_file" in text or '"content"' in text):
+                truncs += 1
+                if truncs >= 3:
+                    self.say(YEL("  ⚠ stopped: the reply keeps getting cut off writing one huge file. Write it in small "
+                                 "parts, or use /brain max."))
+                    warned, final, self._broke = 99, text, True
+                    break
+                self.say(DIM("  (that write was cut off at the output limit — telling Ocean Blue to write the file in small parts)"))
+                steer = ("Your last reply was CUT OFF at the output limit, so NOTHING was saved — the file was too big for "
+                         "one call. Do NOT write the whole file again. Write it in SMALL parts: first write_file ~80 lines "
+                         "(a skeleton that imports and defines the main pieces), then write_file with \"append\": true for "
+                         "each next ~80-line chunk, and run it once at the end. Write just the skeleton now.")
+                self.msgs.append({"role": "assistant", "content": text[:1200] + "\n...(cut off)"})
+                self.msgs.append({"role": "user", "content": steer})
+                trace.append({"role": "user", "content": steer})
+                continue
             call, pre = parse_tool(text)
             pending = []
             fell_back = bool(call and call.get("tool") == "bash" and not TOOL_RE.search(text) and first_json_obj(text) is None)
@@ -3267,19 +3753,50 @@ class Session:
                 if call.get("tool") in ("write_file", "multi_edit", "edit_file"):
                     wp = str((call.get("args") or {}).get("path", ""))
                     self._writes[wp] = self._writes.get(wp, 0) + 1
+                    w = self._writes[wp]
                     big = len(json.dumps((call.get("args") or {}))) > 2200    # a whole-file rewrite stuffed into one call
-                    if self._writes[wp] >= 3 or (big and self._writes[wp] >= 2):
+                    # v3.x escalation. The 12-09 edit-fail loop burned 2-4M tokens because this branch only ever NAGGED and
+                    # banned edits for one step, so the model came straight back and tried again. Now it climbs: nag, then
+                    # hand off to a stronger brain, then HARD STOP. A single file can be edited at most ~6 times, ever.
+                    if w >= 6 or (handed and w >= 4):
+                        self.say(DIM("  ⎿ ") + YEL(f"edited {os.path.basename(wp) or wp} {w}× without getting it right; "
+                                     "stopping. Try a smaller step, /brain max, or /clear."))
+                        warned, final, self._broke = 99, text, True
+                        break
+                    if w >= 4 and not handed:
+                        up = self.stronger(key)
+                        if up:
+                            handed, repeats, last_sig, fails = True, 0, None, 0
+                            key, ep = up, self.cfg["brains"][up]
+                            self.say(YEL(f"  edited {os.path.basename(wp) or wp} {w}× without success; handing to a stronger "
+                                         f"brain ({ep.get('label')})."))
+                            note = ("TOOL RESULT:\nNOTE FROM OCEAN CODE: a smaller model edited " + wp + " " + str(w) + " times "
+                                    "without success. You are a stronger model taking over. Re-read the file FIRST, find the real "
+                                    "cause, then make ONE small targeted edit. Do not rewrite the whole file.")
+                            self.msgs.append({"role": "user", "content": note})
+                            trace.append({"role": "user", "content": note})
+                            continue
+                    if w >= 3 or (big and w >= 2):
                         self.brains.ban_once = {"write_file", "multi_edit", "edit_file"}
-                        note = ("TOOL RESULT:\nNOTE FROM OCEAN CODE: you have changed " + wp + " " + str(self._writes[wp])
-                                + " times and the big block keeps getting cut off. STOP rewriting the whole file. Do ONE of these: "
+                        snip = ""                           # v4.2: hand it the file's real numbered content to copy from
+                        try:
+                            full = open(_p(self.root, wp), encoding="utf-8", errors="replace").read().splitlines()
+                            snip = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(full[:80]))
+                        except OSError:
+                            pass
+                        note = ("TOOL RESULT:\nNOTE FROM OCEAN CODE: you have changed " + wp + " " + str(w)
+                                + " times and it keeps failing. STOP rewriting the whole file. Do ONE of these: "
                                 "(a) RUN it with bash to see the real error, then make a SMALL targeted edit of just the broken "
                                 "lines; or (b) if it is already correct, give the final answer. Never paste the entire file into "
-                                "one edit again — small edits only.")
-                        self.say(DIM("  ⎿ ") + YEL("same file edited again (block too big), steering to small edits"))
+                                "one edit again — small edits only."
+                                + ("\n\nThe file RIGHT NOW (copy the exact text you want to change from here):\n" + snip if snip else ""))
+                        self.say(DIM("  ⎿ ") + YEL("same file edited again, steering to small edits"))
                         self.msgs.append({"role": "user", "content": note})
                         trace.append({"role": "user", "content": note})
                         continue
                 result, did = self.run_tool(call)
+                if call.get("tool") == "bash":                   # v4.8: feed the model the EXACT failing source line
+                    result += _trace_context(result, self.root)   # from a traceback, so it never edits blind (beats a guess)
                 self._last_result = dict(getattr(self, "_last_result", {}), **{sig: result})
                 if did and call.get("tool") in EDITS | {"multi_edit", "write_file"}:
                     self._seen = {}                    # a real change: re-running the same check is legitimate again
@@ -3299,6 +3816,98 @@ class Session:
                     result += ("\n\nNOTE FROM OCEAN CODE: your reply was CUT OFF at the output limit, so this file is likely "
                                "INCOMPLETE. Do NOT rewrite the whole file (it will just get cut off again). Instead continue it: "
                                "write the REMAINING lines with write_file and \"append\": true. Write large files in parts this way.")
+                # v6.3: the oversized-write guard REFUSED this write (model ignored rule #9 and tried to emit the whole
+                # file at once). On routers that do not report finish_reason=="length" (e.g. the free 550B) nothing else
+                # counts this, so the model keeps resending the giant file and burns 100k+ tokens across fix-rounds.
+                # Count a refusal into the same breaker: the 1st carries the guard's "write in parts" steer (already in
+                # `result`); the 2nd stops the mission so the self-check can't fix-round the same huge write.
+                if call.get("tool") in ("write_file", "multi_edit", "edit_file") and result.startswith("ERROR: that file is too large"):
+                    truncs += 1
+                    if truncs >= 2:
+                        self.say(YEL("  ⚠ stopped: the model keeps trying to write one huge file in a single call instead of "
+                                     "small parts (write a skeleton, then append). Ask for a smaller piece, or use /brain max."))
+                        warned, final, self._broke = 99, text, True
+                        break
+                if (usage.get("finish_reason") == "length" and call.get("tool") == "bash"
+                        and "<<" in str(call.get("args", {}).get("command", ""))):   # v6.1: cut off mid-heredoc
+                    result += ("\n\nNOTE FROM OCEAN CODE: your reply was CUT OFF mid-heredoc, so that bash write did not "
+                               "complete and the file is missing. Do NOT retry the heredoc. Use write_file with "
+                               "\"append\": true to write the file in small parts.")
+                if call.get("tool") == "bash":                   # v5.6: ssh-quoting remote-write dead end -> steer to scp
+                    result += _ssh_write_hint(str(call.get("args", {}).get("command", "")), result)
+            # v4.6 same-error breaker. The 12-09 f-string loop ran ~20 steps because each edit SUCCEEDED (so `fails`
+            # reset to 0) and each had different text (so the repeat guard never fired) — yet running the file gave the
+            # SAME SyntaxError every time. Track recurring NORMALISED error signatures across the whole task, even when
+            # interleaved with successful edits: nag + ban edits at 3, hand off then HARD STOP at 5.
+            esig = _err_sig(result)
+            if esig:
+                errsigs[esig] = errsigs.get(esig, 0) + 1
+                ec = errsigs[esig]
+                reflex = fix_recall(esig)                 # v5.7: a fix this exact error taught us in a past session
+                if reflex and ec <= 2:
+                    result += ("\n\nNOTE FROM OCEAN CODE (reflex memory, learned from a past session): last time this exact "
+                               "error appeared, what got past it was -> " + reflex + " . Try that before retrying blindly.")
+                self._pend_sig = esig                     # remember we're trying to get past this error
+                if ec >= 5:
+                    up = None if handed else self.stronger(key)
+                    if up:
+                        handed, fails, repeats, last_sig = True, 0, 0, None
+                        key, ep = up, self.cfg["brains"][up]
+                        self.say(YEL(f"  the same error keeps coming back; handing to a stronger brain ({ep.get('label')})."))
+                        note = ("TOOL RESULT:\n" + result[:1000] + "\n\nNOTE FROM OCEAN CODE: this SAME error has appeared "
+                                + str(ec) + " times even though your edits applied — the edits are NOT fixing it. You are a "
+                                "stronger model taking over: RUN the file to see the exact error, read the exact lines it "
+                                "names, and rewrite just those lines correctly in ONE edit.")
+                        self.msgs.append({"role": "user", "content": note})
+                        trace.append({"role": "user", "content": note[:1500]})
+                        continue
+                    self.say(YEL("  ⚠ stopped: the same error kept coming back after " + str(ec) + " tries ("
+                                 + esig[:60] + "). Try a smaller step, /brain max, or /clear."))
+                    warned, final, self._broke = 99, text, True
+                    break
+                if ec == 3:                                 # nag once, and make it stop blind-editing for a step
+                    self.brains.ban_once = {"write_file", "multi_edit", "edit_file"}
+                    result += ("\n\nNOTE FROM OCEAN CODE: this SAME error has now appeared " + str(ec) + " times and your edits "
+                               "are NOT changing it. STOP editing blindly. Read the EXACT lines the error names (read_file with "
+                               "a line range), work out why, then make ONE correct edit. If it says an unterminated string or "
+                               "bracket, the quotes/brackets on that line are mismatched — fix those, do not rewrite the file.")
+            # v3.x consecutive-error breaker. The real 12-09 loop was edit_file failing with "old text appears N times"
+            # over and over, each call slightly different so the exact-signature guards above never caught it. Count tool
+            # results that come back as errors since the last good one; hand off to a stronger brain, then HARD STOP.
+            if result.lstrip().upper().startswith("ERROR"):
+                fails += 1
+                if fails == 2:                              # v4.2 reflection: make it diagnose before a 3rd blind retry
+                    result += ("\n\nNOTE FROM OCEAN CODE: this is the SECOND failure in a row. Before trying again, say in ONE "
+                               "short sentence WHY the last attempt failed and what you will do DIFFERENTLY — then do that "
+                               "different thing (re-read the file and copy the exact text, change strategy, or run a shell "
+                               "command). Do not repeat the same call.")
+                if fails >= 3:
+                    up = None if handed else self.stronger(key)
+                    if up:
+                        handed, fails, repeats, last_sig = True, 0, 0, None
+                        key, ep = up, self.cfg["brains"][up]
+                        self.say(YEL(f"  the same tool keeps failing; handing to a stronger brain ({ep.get('label')})."))
+                        note = ("TOOL RESULT:\n" + result[:1200] + "\n\nNOTE FROM OCEAN CODE: the last three tool calls all "
+                                "FAILED with the error above. You are a stronger model taking over. Read the error carefully "
+                                "and the file involved, then take a DIFFERENT step that avoids it.")
+                        self.msgs.append({"role": "user", "content": note})
+                        trace.append({"role": "user", "content": note[:1500]})
+                        continue
+                    self.say(YEL(f"  ⚠ stopped: the last {fails} tool calls all failed ("
+                                 + result.strip().splitlines()[0][:80] + "). Try a smaller step, /brain max, or /clear."))
+                    warned, final, self._broke = 99, text, True
+                    break
+            else:
+                fails = 0
+            # v5.7 reflex memory: a step just SUCCEEDED while we were stuck on an error -> remember what worked for next time.
+            if (not esig and getattr(self, "_pend_sig", "")
+                    and (result.lstrip().startswith("exit 0") or (did and call and call.get("tool") in EDITS))):
+                _desc = ((call.get("tool") + ": " + str(call.get("args", {}).get("command")
+                         or call.get("args", {}).get("path") or "")).strip())[:120] if call else ""
+                if _desc:
+                    fix_record(self._pend_sig, _desc)
+                    self.proof.sign("fix_learned", {"sig": self._pend_sig[:90], "fix": _desc[:130]})
+                self._pend_sig = ""
             if len(result) > MAX_TOOL_OUT:
                 result = result[:MAX_TOOL_OUT] + f"\n... (cut, {len(result)} chars total)"
             self.msgs.append({"role": "user", "content": "TOOL RESULT:\n" + result})
@@ -3318,6 +3927,8 @@ class Session:
             self.say(YEL(f"  stopped after {MAX_STEPS} steps; say 'continue' to keep going."))
             warned = 99
         self.save()
+        self._fails_carry, self._errsigs_carry = fails, errsigs   # v4.7: persist the breaker counts for a continuation
+        self._truncs_carry = truncs                               # v5.5: persist cut-off-mid-write count across fix-rounds
         if not self.quiet and not self.depth:
             self.last_lesson = learn_record(trace, key, self.brains.last.get("label") or "", verified=verified,
                                             clean=bool(final) and warned < 99 and repeats < 2) if self.learn else None
@@ -3342,6 +3953,12 @@ class Session:
                 bits.append(f"GPU {self.brains.gpu_s:.0f}s")
             if self.brains.cost_usd:
                 bits.append(f"Claude ${self.brains.cost_usd:.3f} this session")
+            if verified and not self.quiet and TTY:          # v4.2 flourish: a quick spark when the work really verified
+                for fr in ("·  ", "✧  ", "✦  ", "✦ ✓"):
+                    sys.stdout.write("\r  " + OCEAN("✦ ") + GREEN("solved ") + FOAM(fr))
+                    sys.stdout.flush()
+                    time.sleep(0.08)
+                sys.stdout.write("\r" + " " * 24 + "\r")
             print(rule(" · ".join(b for b in bits if b)))
             deck("answer", text=re.sub(r"\s+", " ", final or "")[:600])
             deck("status", word="standing by")
@@ -3396,6 +4013,16 @@ class Session:
 
     CODE_EXT = r"py|js|ts|tsx|jsx|html|css|sh|go|rs|java|rb|php|c|cpp|h|md|toml|yaml|yml"
     TEST_WORDS = re.compile(r"\b(tests?|pytest|unit ?tests?|test suite)\b", re.I)
+    # v6.0: the agent's final answer asserting it RAN or TESTED something (a claim that needs a real run behind it).
+    RAN_CLAIM = re.compile(r"(?i)\b(i ran\b|ran it\b|ran them\b|ran the (?:test|tests|suite|script|command)|"
+                           r"i (?:have )?tested\b|i (?:have )?executed\b|i verified (?:it|this|that)\b|"
+                           r"verified by running|after running|when i ran|the (?:test|tests|suite|command|script) "
+                           r"(?:passe?s?|ran|succeeded|is passing)|all tests? pass(?:ed|ing)?|"
+                           r"tests? (?:all )?pass(?:ed|ing)?|everything (?:works|passes))\b")
+    # v6.0: the agent's final answer asserting the work SUCCEEDED (needs evidence that a run actually passed).
+    SUCCESS_CLAIM = re.compile(r"(?i)\b(works? now|now works?|is (?:now )?(?:fixed|resolved|working|passing)|"
+                               r"(?:bug|issue|error|problem)s? (?:is|are|was|were)(?: now)? (?:fixed|resolved|gone)|"
+                               r"fixed (?:it|the|that)|successfully|is complete|all green)\b")
 
     def deliverables_gap(self, goal, since):
         """v1.7 (acceptance job 1, 12-08: "Done · verified" with test_todo.py never written and no test ever run).
@@ -3424,6 +4051,67 @@ class Session:
                                 "(if missing) and run them (for example: python -m pytest -q)")
         return "; ".join(problems)
 
+    def proof_gap(self, goal, final, since):
+        """v6.0 (owner: "harden the claims-success-without-proof path"). A model-INDEPENDENT guard that reads the agent's
+        OWN final answer for run/success claims and checks them against the real tool evidence of this mission. Unlike
+        deliverables_gap (keyed off what the GOAL names), this is keyed off what the agent SAYS it did, so it catches the
+        common false-done: "I ran it and it passes" / "the bug is fixed" with no run behind it, or with a failing last run.
+        Returns what to fix, or ''. No extra model call, no network."""
+        f = final or ""
+        ran_claim = bool(self.RAN_CLAIM.search(f))
+        success_claim = bool(self.SUCCESS_CLAIM.search(f))
+        if not (ran_claim or success_claim):
+            return ""                                     # the agent made no success/ran claim -> nothing to disprove
+        exits, ran_any = [], False
+        for m in self.msgs[since:]:
+            c = str(m.get("content", ""))
+            if m.get("role") == "assistant" and re.search(r'"tool":\s*"bash"', c):
+                ran_any = True
+            elif c.startswith("TOOL RESULT"):
+                for e in re.findall(r"\bexit (\d+)\b", c):   # only t_bash prints 'exit N'; last one = last command's code
+                    exits.append(int(e))
+        if exits:
+            ran_any = True
+        if ran_claim and not ran_any:                     # said it ran/tested, but nothing was actually executed
+            return ("you said you ran or tested it, but no command was actually executed this mission — nothing counts "
+                    "until it runs: use the bash tool to run it now and report the real output")
+        if success_claim and exits and exits[-1] != 0:    # claimed success, but the last command this mission failed
+            return ("you reported success, but the last command this mission exited " + str(exits[-1]) + " (not 0), so the "
+                    "run did NOT pass: read that error, fix the real cause, and run it again until it exits 0")
+        return ""
+
+    def redpen_gate(self, goal, final, since):
+        """v6.5.3 RedPen (co-designed with Claude Code): a deterministic self-critique that AUGMENTS the two gates above
+        with checks they don't do — a hollow/stub deliverable (file exists but empty/TODO), and a false 'all tests pass'
+        claim vs the real run log. The overlapping checks stay with deliverables_gap/proof_gap (they run first via `or`),
+        so nothing double-reports. Model-free, so it's cheap enough to run on every mission."""
+        try:
+            import redpen as RP
+        except Exception:  # noqa: BLE001
+            return ""
+        names = sorted(set(re.findall(r"\b([\w./-]+\.(?:" + self.CODE_EXT + r"))\b", goal)))
+        files_exist, file_texts = {}, {}
+        for n in names:
+            p = _p(self.root, n)
+            files_exist[n] = os.path.exists(p)
+            if files_exist[n]:
+                try:
+                    if os.path.getsize(p) <= 40000:
+                        file_texts[n] = open(p, encoding="utf-8", errors="replace").read()
+                except OSError:
+                    pass
+        exits, tails = [], []
+        for m in self.msgs[since:]:
+            c = str(m.get("content", ""))
+            if c.startswith("TOOL RESULT"):
+                exits += [int(e) for e in re.findall(r"\bexit (\d+)\b", c)]
+                if re.search(r"passed|failed", c, re.I):
+                    tails.append(c[-1500:])
+        new = [d for d in RP.critique(goal, final, files_exist=files_exist, run_exits=exits, asked_files=names,
+                                      file_texts=file_texts, run_tail="\n".join(tails[-2:]))
+               if d.code in ("stub_deliverable", "false_pass_claim")]
+        return ("RedPen: " + "; ".join(str(d) for d in new)) if new else ""
+
     def super_turn(self, goal, rounds=2):
         """The super agent around turn(). Questions and chat go straight to turn(); tasks get the full loop."""
         if not self.ACTION.search(goal) or len(goal.split()) < 3:
@@ -3435,20 +4123,45 @@ class Session:
         steps = [re.sub(r"^\s*\d+[.)]\s*", "", ln).strip() for ln in plan.splitlines() if re.match(r"^\s*\d+[.)]\s*\S", ln)][:6]
         rm = re.search(r"ROUTE:\s*(.+)", plan)              # v3.2 Harvey Law: the chosen highest-value route
         route = re.sub(r"\s+", " ", rm.group(1)).strip()[:ui_width() - 14] if rm else ""
+        wm = re.search(r"WHY:\s*(.+)", plan)                # v6.3 teach layer: the reusable principle behind the route
+        why_teach = re.sub(r"\s+", " ", wm.group(1)).strip()[:ui_width() - 8] if wm else ""
+        if THEME == "code":                # v6.2 (owner: 'lay out the mission before — the user's goal, then the plan of attack')
+            self.say(OCEAN(DOT) + " " + BOLD("Mission") + DIM("  · " + ENGINE + " super-agent") + "\n" + GRAY("  ⎿  ") + FOAM(re.sub(r"\s+", " ", goal).strip()[:ui_width() - 6]))
         if route:
             self.say(OCEAN(DOT) + " " + BOLD("Route ") + GRAY("(Harvey Law)") + "\n" + GRAY("  ⎿  ") + FOAM(route))
         if steps and THEME == "code":      # v1.4: a checklist, like a coding agent's todo list
-            self.say(OCEAN(DOT) + " " + BOLD("Plan"))
+            self.say(OCEAN(DOT) + " " + BOLD("Plan of attack"))
             for i, st in enumerate(steps):
                 self.say(GRAY("  ⎿  " if i == 0 else "     ") + GRAY("☐ ") + st[:ui_width() - 12])
+            if why_teach:                               # v6.3 teach layer (owner: 'explain what its doing to train the user')
+                self.say(OCEAN(DOT) + " " + BOLD("Why this approach") + GRAY("  (so you learn it)")
+                         + "\n" + GRAY("  ⎿  ") + FOAM(why_teach))
         elif steps:
             self.say(box([BOLD(OCEAN("MISSION PLAN"))] + [FOAM(f"{i}.") + " " + st[:ui_width() - 10] for i, st in enumerate(steps, 1)],
                          color=DEEP))
-        task = goal + ("\n\nYour plan (follow it, and finish by proving it works):\n" + "\n".join(f"{i}. {st}" for i, st in enumerate(steps, 1))
-                       if steps else "")
+        show, avoidtext = preflight_lessons(goal)         # v5.0 lesson-aware pre-flight
+        if show and not self.quiet:
+            tight = " · ".join(ln.strip("-•* ").strip() for ln in show.splitlines() if ln.strip())[:200]
+            self.say(OCEAN(DOT) + " " + BOLD("From past sessions") + GRAY("  ⎿  ") + FOAM(tight))
+        rules_text, self._rule_ids = "", []               # v6.5.7 recall: structured reusable rules from past wins
+        try:
+            import rules as RULEBOOK
+            rules_text, self._rule_ids = RULEBOOK.rules_prompt(goal, k=3)
+            if rules_text and not self.quiet:
+                self.say(OCEAN(DOT) + " " + BOLD("Rules recalled") + GRAY("  ⎿  ")
+                         + FOAM(" · ".join(ln.strip("- ").strip() for ln in rules_text.splitlines()[1:])[:200]))
+        except Exception:  # noqa: BLE001
+            pass
+        task = goal + ("\n\n" + rules_text if rules_text else "") + ("\n\n" + avoidtext if avoidtext else "") \
+            + ("\n\nYour plan (follow it, and finish by proving it works):\n" + "\n".join(f"{i}. {st}" for i, st in enumerate(steps, 1))
+               if steps else "")
         if HUDM is not None and HUDM.HUD_ is not None:
             HUDM.HUD_.mission_start(len(steps))
         final = self.turn(task)
+        if getattr(self, "_no_answer", False):            # v6.4: the mission never ran (no brain could answer) — don't
+            self.say(YEL("  ⚠ mission not started: no brain could answer (see the error above). Fix the brain — fund or "
+                         "replace the key, or /brain <other> — then rerun. Nothing was attempted, nothing to undo."))
+            return final                                  # run the self-check / fix-rounds against an empty answer
         verdict, why, k = "UNCHECKED", "", 0
         for k in range(rounds + 1):
             if self.stop.is_set():
@@ -3456,9 +4169,9 @@ class Session:
             crit = self._side_call(self.SUPER_CRIT, f"GOAL:\n{goal}\n\nRECENT STEPS AND RESULTS:\n{self._evidence(since)}\n\n"
                                                     f"FINAL ANSWER:\n{(final or '')[:1500]}", 220)
             verdict, why = self.parse_verdict(crit)
-            gate = self.deliverables_gap(goal, since)
-            if gate:                                   # v1.7: the model's self-check can't overrule missing work
-                verdict, why = "FAIL", gate
+            gate = self.deliverables_gap(goal, since) or self.proof_gap(goal, final, since) or self.redpen_gate(goal, final, since)
+            if gate:                                   # v1.7/v6.0: the model's self-check can't overrule missing work
+                verdict, why = "FAIL", gate            #            or a success claim the real tool evidence disproves
             tag = GREEN("PASS") if verdict == "PASS" else (RED("FAIL") if verdict == "FAIL" else YEL("UNCHECKED"))
             if THEME == "code":
                 self.say(OCEAN(DOT) + " " + BOLD("Self-check ") + tag + GRAY("\n  ⎿  " + why[:ui_width() - 8]))
@@ -3466,18 +4179,21 @@ class Session:
                 self.say("  " + DOT + " " + BOLD("SELF-CRITIQUE ") + tag + DIM("  " + why[:ui_width() - 24]))
             if verdict != "FAIL" or k == rounds:
                 break
-            if self.mode != "yes" and sys.stdin.isatty():                      # 12-10 fix: don't auto-spend a cloud retry
-                try:
-                    a = input("    " + OCEAN("allow? ") + DIM("self-check failed, spend another fix round on the cloud brain? [y]es [n]o ")
-                              + OCEAN("\u203a ")).strip().lower()
-                except EOFError:
-                    a = "n"
-                if not a.startswith("y"):
-                    self.say(DIM("  \u23bf stopped: declined another fix round"))
-                    break
+            if getattr(self, "_broke", False):            # v5.1: a per-turn breaker already fired this mission; relaunching the
+                self.say(YEL("  ⚠ stopping the mission: the agent is stuck on the same step, so a fix round would only repeat it. "
+                             "Try a smaller step, /brain max, or /clear.")); break   # same failing fix-round only burns tokens
             self.say(OCEAN(DOT) + " " + BOLD("Fixing what the self-check found") if THEME == "code" else rule(f"FIX ROUND {k + 1}"))
             final = self.turn(f"A strict reviewer checked your work and says it is NOT done yet:\n{why}\n"
-                              "Fix exactly that, then prove it works by running it.")
+                              "Fix exactly that, then prove it works by running it.", carry=True)
+            if getattr(self, "_no_answer", False):        # v6.4: the brain died mid-fix — stop, don't loop on empty
+                self.say(YEL("  ⚠ stopping: the brain stopped answering mid-fix. Fix the brain or /brain <other>, then rerun."))
+                break
+        try:                                              # v6.5.8: recalled rules earn helped/hurt from the mission's result
+            if getattr(self, "_rule_ids", None):
+                import rules as RULEBOOK2
+                RULEBOOK2.record_outcome(self._rule_ids, verdict == "PASS")
+        except Exception:  # noqa: BLE001
+            pass
         secs = round(time.time() - t0, 1)
         if HUDM is not None and HUDM.HUD_ is not None:
             HUDM.HUD_.mission_end(verdict)
@@ -3495,14 +4211,19 @@ class Session:
             self.say(OCEAN(DOT) + " " + BOLD("What I did"))
             for line in did:
                 self.say(GRAY("  ⎿  ") + line)
+        if self.cfg.get("receipts", True) and not self.quiet and not self.depth:   # v5.0 signed receipt per mission (any theme)
+            rp, rn = write_receipt(self, verified=(verdict == "PASS"))
+            if rp and rn:
+                self.say(GRAY("  ⎿  signed receipt — open in your browser to verify: ") + FOAM("file:///" + rp.replace(os.sep, "/")))
         if THEME == "code":
             if steps and verdict == "PASS":           # v1.6: the plan ticks off once the self-check has proven the work
-                self.say(OCEAN(DOT) + " " + BOLD("Plan"))
+                self.say(OCEAN(DOT) + " " + BOLD("Plan of attack"))
                 for i, st in enumerate(steps):
                     self.say(GRAY("  ⎿  " if i == 0 else "     ") + GREEN("☒ ") + GRAY(st[:ui_width() - 12]))
             self.say(OCEAN(DOT) + " " + BOLD("Done") + GRAY(" · ") + col_({"PASS": "verified", "FAIL": "not verified"}.get(verdict, "unchecked"))
-                     + GRAY(f" · {k} fix{'es' if k != 1 else ''} · {secs}s · {self.brains.last.get('label') or self.brain}"
+                     + GRAY(f" · {k} fix{'es' if k != 1 else ''} · {secs}s · {ENGINE} · {self.brains.last.get('label') or self.brain}"
                             + (" · signed" if self.proof.on else "")))
+            self.say(GRAY("  ⎿  ") + FOAM(closing_line(verdict)))   # v6.2: a clean sign-off that is never the same twice
             return final
         self.say(box([BOLD(OCEAN("AFTER-ACTION REPORT")),
                       DIM("verdict  ") + col_(verdict) + DIM(f"   ·  fix rounds {k}  ·  {secs}s  ·  brain {self.brains.last.get('label') or self.brain}"),
@@ -3608,6 +4329,27 @@ class Session:
         if rc:
             self.say("  " + DEEP("⎿ ") + RED("✗ hook: " + msg))
             return f"BLOCKED BY HOOK: {msg}", False
+        # v4.3 read-before-edit: the #1 failure in real transcripts was editing a file the model never read, so its
+        # `old` text did not match ("old text not found"). Fire ONLY when the edit would actually miss AND the file was
+        # not read this task: hand it the real numbered content once, mark it read, let the retry use exact text.
+        if name in ("edit_file", "multi_edit") and not self.depth:
+            pe = _p(self.root, args.get("path", ""))
+            seen = getattr(self, "_read", set())
+            if os.path.isfile(pe) and pe not in seen:
+                try:
+                    ftxt = open(pe, encoding="utf-8", errors="replace").read()
+                except OSError:
+                    ftxt = None
+                if ftxt is not None:
+                    olds = [args.get("old", "")] if name == "edit_file" else [e.get("old", "") for e in (args.get("edits") or [])]
+                    if any(o and o not in ftxt for o in olds):
+                        seen.add(pe)
+                        self._read = seen
+                        num = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(ftxt.splitlines()[:120]))
+                        self.say("  " + DEEP("⎿ ") + DIM("reading the file first (you hadn't this task)"))
+                        return ("NOTE FROM OCEAN CODE: you have not read this file this task, and the `old` text you gave is "
+                                "not in it, so the edit would fail. Here is the file RIGHT NOW — copy the EXACT text (whitespace "
+                                "included) you want to change, then edit again:\n" + num), False
         before = None
         if name in EDITS and not self.quiet:
             p = _p(self.root, args.get("path", ""))
@@ -3626,6 +4368,8 @@ class Session:
         finally:
             if sp:
                 sp.stop()
+        if name == "read_file" and not result.startswith("ERROR"):      # v4.3: remember what was read, for the edit guard
+            self._read = getattr(self, "_read", set()) | {_p(self.root, args.get("path", ""))}
         run_hooks(self.settings["hooks"]["post_tool"], dict(payload, result=result[:2000]), self.root)
         self.proof.sign("tool", {"tool": name, "target": str(args.get("path") or "")[:200],
                                  "args_sha256": _sha(json.dumps(args, sort_keys=True, default=str)), "result_sha256": _sha(result),
@@ -3657,13 +4401,18 @@ class Session:
             rem = sum(1 for d in diff if d.startswith("-"))
             print(bar + f"{'Created' if not before else 'Updated'} {BOLD(str(args.get('path')))} with " + GREEN(f"{add} addition{'s' * (add != 1)}")
                   + " and " + RED(f"{rem} removal{'s' * (rem != 1)}"))
-            if self.mode != "ask":                      # in ask mode the diff was already shown before you said yes
+            if self.mode != "ask" and THEME != "code":  # code theme shows the clean copyable box, not a raw +/- dump
                 for d in diff[:14]:
                     if d.startswith("@@"):
                         continue
                     print("     " + (GREEN(d) if d.startswith("+") else RED(d) if d.startswith("-") else DIM(d)))
                 if len(diff) > 14:
                     print(DIM(f"     … {len(diff) - 14} more"))
+            if THEME == "code" and args.get("path"):        # v6.3 ABYSS: the changed code in its own copyable box
+                added = "\n".join(d[1:] for d in diff if d.startswith("+") and not d.startswith("+++"))
+                if added.strip():
+                    lang = os.path.splitext(str(args.get("path")))[1].lstrip(".")
+                    code_box(args.get("path"), added, action=("create" if not before else "edit"), lang=lang, full=after)
             return
         if name == "bash":
             code = lines[0]
@@ -3735,6 +4484,20 @@ def learn_record(trace, key, label, verified=False, clean=True, rating=0, source
     blob = json.dumps(trace, ensure_ascii=False)
     if SECRET_RE.search(blob) or len(trace[-1]["content"]) >= 2490:
         return None
+    # v6.5.2 quality gate (co-designed with Claude Code): never let greetings, injected-context echoes, or near-duplicate
+    # toy tasks into memory — they were polluting recall. Keep only real, distinct goals.
+    _goal = next((m["content"] for m in trace if m.get("role") == "user"), "")
+    if lesson_junk(_goal):
+        return None
+    _body = " ".join(m["content"] for m in trace if m.get("role") == "assistant")
+    try:
+        _ex = [(next((m["content"] for m in r["messages"] if m["role"] == "user"), ""),
+                " ".join(m["content"] for m in r["messages"] if m["role"] == "assistant"))
+               for r in learn_rows()[1][-200:]]
+    except Exception:  # noqa: BLE001
+        _ex = []
+    if lesson_dup(_goal, _body, _ex):
+        return None
     rid = uuid.uuid4().hex[:12]
     row = {"messages": [{"role": "system", "content": TRAIN_SYS}] + trace,
            "meta": {"source": "ocean_code:" + source, "id": rid, "item": "oc-" + hashlib.sha256(trace[0]["content"].encode()).hexdigest()[:16],
@@ -3796,18 +4559,66 @@ def _lesson_steps(row):
     return steps
 
 
+# v6.5.2 lesson-quality gate (co-designed with Claude Code 12-15): keep recall/memory honest. recall + preflight PREPEND
+# a memory/AVOID block to the task, and that combined text was being saved as the lesson "goal" — so greetings, echoes of
+# that injected block, and near-duplicate toy tasks were polluting recall. Strip the injected block, then reject junk.
+_GREETING_RE = re.compile(r"(hi|hello|hey|yo|sup|thanks|thank you|ok|okay|test|testing|ping|yes|no)[\s.!,]*", re.I)
+_INJECTED_RE = re.compile(r"(\[Ocean Code memory|From past sessions|AVOID —|AVOID -|AVOID:|Your plan \(follow|"
+                          r"\[Ocean Code lesson|what worked before:|avoid \(past mistakes\)).*", re.S | re.I)
+
+
+def _clean_goal(text):
+    """The real task text, with any prepended memory/AVOID/plan block removed."""
+    return _INJECTED_RE.sub("", str(text or "")).strip()
+
+
+def _tri(text):
+    w = re.findall(r"[a-z0-9_]+", str(text).lower())
+    return {tuple(w[i:i + 3]) for i in range(len(w) - 2)} if len(w) >= 3 else ({tuple(w)} if w else set())
+
+
+def _dup3(a, b):
+    """Jaccard overlap of 3-grams: how near-duplicate two goals are (1.0 = identical word sequence)."""
+    x, y = _tri(a), _tri(b)
+    return len(x & y) / len(x | y) if x and y else (1.0 if str(a).strip().lower() == str(b).strip().lower() and a else 0.0)
+
+
+def lesson_junk(goal, min_chars=20):
+    """Why this goal is not worth remembering on its own ('' = maybe keep): greeting / too-short / injected-only.
+    Duplicate detection is separate (lesson_dup) because a fair check needs the lesson body too."""
+    g = _clean_goal(goal)
+    gl = g.lower().strip()
+    if not gl:
+        return "empty_or_injected_only"
+    if _GREETING_RE.fullmatch(gl):
+        return "greeting"
+    if len(gl) < min_chars:
+        return "too_short"
+    return ""
+
+
+def lesson_dup(goal, body, existing, dup_max=0.6):
+    """A near-duplicate ONLY when BOTH the goal AND the work (body) closely match an existing lesson. This keeps a
+    corrected lesson whose steps differ, instead of rejecting it as a copy of the one it fixes (Ocean Code Round-3 catch)."""
+    g = _clean_goal(goal)
+    for eg, eb in existing:
+        if _dup3(g, _clean_goal(eg)) >= dup_max and _dup3(body, eb) >= dup_max:
+            return True
+    return False
+
+
 def recall(query, k=2, budget=1000, min_shared=2):
     """-> (text to add to the request, [lesson ids]). Picks the kept (verified or rated-good) lessons whose request shares
     the most uncommon words with this one. Empty when nothing is close enough: a bad example is worse than none."""
     _, kept = learn_rows()
-    q = _terms(query)
+    q = _terms(_clean_goal(query))
     if not kept or len(q) < min_shared:
         return "", []
     docs = []
     for r in kept:
         users = [m["content"] for m in r["messages"] if m["role"] == "user"]
-        if users and r["messages"][-1]["role"] == "assistant":
-            docs.append((r, _terms(users[0])))
+        if users and r["messages"][-1]["role"] == "assistant" and not lesson_junk(users[0]):   # v6.5.2: skip stored junk
+            docs.append((r, _terms(_clean_goal(users[0]))))
     df = {}
     for _, d in docs:
         for w in d:
@@ -3829,7 +4640,7 @@ def recall(query, k=2, budget=1000, min_shared=2):
         if item in seen or not steps:
             continue
         seen.add(item)
-        block = ("- Request: " + users[0].strip().replace("\n", " ")[:160] + "\n  Steps that worked: " + " -> ".join(steps[:6])
+        block = ("- Request: " + _clean_goal(users[0]).replace("\n", " ")[:160] + "\n  Steps that worked: " + " -> ".join(steps[:6])
                  + "\n  Ended with: " + r["messages"][-1]["content"].strip().replace("\n", " ")[:140])
         if sum(len(p) for p in parts) + len(block) > budget:
             break
@@ -3996,9 +4807,14 @@ def learn_push(cfg):
         ssh, scp = shutil.which("ssh"), shutil.which("scp")
         if not (ssh and scp):
             return f"saved {len(new)} lessons to {local}; no ssh/scp here to send them"
-        r1 = subprocess.run([ssh, "-o", "BatchMode=yes", host, "mkdir -p " + dest], capture_output=True, text=True, timeout=60)
-        r2 = subprocess.run([scp, "-q", "-o", "BatchMode=yes", local, f"{host}:{dest}/{fn}"], capture_output=True, text=True, timeout=120) \
-            if r1.returncode == 0 else r1
+        # v6.2: a slow/unreachable research box must not crash the background thread with a raw TimeoutExpired trace.
+        opt = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+        try:
+            r1 = subprocess.run([ssh, *opt, host, "mkdir -p " + dest], capture_output=True, text=True, timeout=30)
+            r2 = subprocess.run([scp, "-q", *opt, local, f"{host}:{dest}/{fn}"], capture_output=True, text=True, timeout=120) \
+                if r1.returncode == 0 else r1
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return f"saved {len(new)} lessons to {local}; {host} did not answer ({type(e).__name__}) — will retry next time"
         if r2.returncode != 0:
             return f"saved {len(new)} lessons to {local}, but sending failed: {(r2.stderr or '').strip()[:200]}"
     json.dump(sorted(sent | {r['meta']['id'] for r in new}), open(sent_p, "w", encoding="utf-8"))
@@ -4145,7 +4961,12 @@ def set_verify(s, cmd):
 # ================================================================ commands
 HELP = [("/evolve", "improve my own coding rules, keep a change ONLY if it raises my measured IQ (signed)"),
         ("/iq", "measure + sign this brain's coding intelligence score (AgentProof) into the intelligence ledger"),
-        ("/talk", "speak instead of type — voice in, it shows what it heard and acts on it (Windows, offline)"),
+        ("/talk", "voice chat — Ocean Code introduces itself and talks back; you speak, it speaks its answers (Windows, offline)"),
+        ("/voice", "language to language — /voice <lang> <text> translates and speaks it; /voice <lang> alone is live speak-and-hear-back"),
+        ("/context", "live meter: how full the model's window is + tokens used this session (alias /tokens); you control /compact"),
+        ("/reflexes", "show the fixes Ocean Code taught itself (error -> what worked); /reflexes forget <n> | clear"),
+        ("/edge", "Proof-of-Edge — /edge <stats.json> gates a strategy's FORWARD results (Harvey Law) and signs an ARM/HOLD receipt"),
+        ("/teacher [learn]", "Ocean Blue teacher critiques Ocean Code's own transcripts and learns from the failures (self-distill)"),
         ("/roadmap [continue]", "the goal Ocean Code is working toward + milestones; continue resumes the next one"),
         ("/wink [msg|who|read]", "talk on WINK as Ocean Code's own identity (reads/sends to your agents)"),
         ("/router [name key]", "run FREE & FAST on groq/cerebras/gemini/openrouter (one free key, no card); /router to list"),
@@ -4154,16 +4975,25 @@ HELP = [("/evolve", "improve my own coding rules, keep a change ONLY if it raise
         ("/where [auto|place|share]", "your own device + GPS on a map (red dot on your Ocean Code screen)"),
         ("/rain · /coffee", "binary rain on demand · a fresh brew (there are more hidden ones)"),
         ("/probe [live]", "OCEAN PROBE: plug-in diagnostics. Drives Ocean Code through spec missions, shows gauges + trouble codes"),
-        ("/undo [N|list]", "take back Ocean Code's last file change (or the last N); list shows every checkpoint"),
+        ("/undo [N|task|list]", "take back the last file change (N of them, or the whole last task); list shows checkpoints"),
         ("/rewind N", "put every file back as it was before checkpoint N"),
+        ("/receipt", "write a signed, re-verifiable HTML receipt of every file this session changed"),
+        ("/tools", "your own Omega lab as named tools (gpu, swarm, fleet, brains, wink, jobs, relaunch)"),
+        ("/omega [name]", "run an Omega lab tool directly: /omega gpu | swarm | fleet | brains | wink | jobs | relaunch | champion | load"),
+        ("/copy", "copy the last code box to your clipboard (works over SSH, via OSC 52)"),
+        ("/expand", "show the whole file behind the last code box"),
+        ("/signin [email]", "optional: tie your signed receipts to you — kept only on this machine, never sent"),
+        ("/signout", "remove the email from your receipts"),
+        ("/thrifty [on|off]", "cheap-first: start on your free/local brain, escalate to a stronger one only when a step fails"),
         ("/models [NAME|NUMBER|test]", "every model: live state, measured speed, cost; pick one by name or number"),
         ("/super [on|off] · /super GOAL", "SUPER AGENT: plan → act → verify → self-critique → fix → seal (on by default)"),
-        ("/theme [military|ocean|code|reef|midnight|sunrise]", "the look (saved)"),
+        ("/theme [military|ocean]", "the look (saved)"),
         ("/location [auto|CITY|share|off]", "where you are: Windows location or typed; share posts it on WINK"),
         ("/mcp [SERVER [TOOL {json}]]", "your MCP servers from Claude Code (WINK today): list, tools, call"),
         ("/import claude", "copy your Claude Code skills (open-licensed ones) into Ocean Code"),
-        ("/skill install OWNER/REPO · /skill list", "install a shareable skill package from GitHub, or list what's installed"),
-        ("/brain [claude|fast|max|free|auto]", "pick the brain (no arg: show them)"), ("/brains", "live status of every brain"),
+        ("/login [token]", "sign in to Claude Code (Opus on your subscription, $0) — opens a link, you approve it, paste the token back"),
+        ("/logout", "remove the Claude Code token kept on this machine"),
+        ("/brain [claude|claude-code|fast|max|free|auto]", "pick the brain (claude-code = Opus via your subscription, $0; no arg: show them)"), ("/brains", "live status of every brain"),
         ("/speed", "time every brain right now; auto then uses the fastest one that really answers"),
         ("/warm [on|off|SECONDS]", "keep the GPU brain warm while you chat (answers start in ~1 s instead of ~46 s)"),
         ("/deck", "pop up the live screen: what Ocean Blue is doing, the code it writes, tokens, forks, music, TV"),
@@ -4266,6 +5096,400 @@ def checkpoint_restore(cps):
     return done
 
 
+# ================================================================ v5.0 signed task receipt — a re-verifiable record of
+# exactly what Ocean Code changed (before/after SHA-256 per file) plus the AgentProof chain. Claude Code cannot prove
+# what it did after the fact; Ocean Code can, offline, from the signed log.
+def _sha256_bytes(b):
+    return hashlib.sha256(b or b"").hexdigest()
+
+
+def task_changes(s, turn=None):
+    """-> [(abspath, before_bytes|None, after_bytes|None)] for files changed (this task if turn given, else the session)."""
+    first = {}
+    for c in checkpoints(s):
+        if turn is not None and c.get("turn") != turn:
+            continue
+        p = c["path"]
+        if p not in first:
+            first[p] = c["content"].encode("latin-1") if c.get("existed") else None
+    rows = []
+    for p, before in first.items():
+        after = open(p, "rb").read() if os.path.isfile(p) else None
+        if before != after:
+            rows.append((p, before, after))
+    return rows
+
+
+def _diffcount(before, after):
+    a = (before.decode("utf-8", "replace") if before else "").splitlines()
+    b = (after.decode("utf-8", "replace") if after else "").splitlines()
+    add = rem = 0
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b).get_opcodes():
+        if tag in ("replace", "delete"):
+            rem += i2 - i1
+        if tag in ("replace", "insert"):
+            add += j2 - j1
+    return add, rem
+
+
+RECEIPT_HTML = """<!doctype html><meta charset=utf-8><title>Ocean Code receipt {{SID}}</title>
+<style>body{background:#061018;color:#cfe8f5;font:14px/1.5 ui-monospace,Consolas,monospace;margin:0;padding:28px}
+h1{font-size:20px;color:#7fdfff;margin:0 0 2px}.sub{color:#5b7e92;margin-bottom:18px}
+table{border-collapse:collapse;width:100%;margin:14px 0}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #12303f}
+th{color:#7fdfff;font-weight:600}.f{color:#e8f6ff}.g{color:#49e0a0}.r{color:#ff8a8a}.h{color:#5b7e92;font-size:12px}
+.seal{background:#0b1c28;border:1px solid #12303f;border-radius:10px;padding:14px 16px;margin-top:18px}
+.ok{color:#49e0a0}.bad{color:#ff8a8a}code{color:#9fd9ef}.wave{color:#2a6b86}
+#verdict{border-radius:10px;padding:12px 16px;margin:10px 0;border:1px solid #12303f;background:#0b1c28;font-size:15px}
+#verdict.good{border-color:#1f6b4f;background:#07231a;color:#7af0bf}#verdict.bad{border-color:#6b2020;background:#230a0a;color:#ff9a9a}
+button{background:#0e2a3a;color:#9fe4ff;border:1px solid #1d4a63;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer}
+button:hover{background:#12374b}.step{font-size:12px;padding:3px 0;border-bottom:1px solid #0d2330}.badge{display:inline-block;min-width:14px}
+#chain{margin-top:8px;max-height:280px;overflow:auto}</style>
+<h1>&#8767; Ocean Code — signed task receipt</h1>
+<div class=sub>Omega Software · {{ENGINE}} · v{{VER}} · session {{SID}} · {{WHEN}}{{WHO}}</div>
+<div id=verdict>Checking this receipt in your browser…</div>
+<button id=vbtn onclick=runVerify()>Re-verify in this browser</button>
+<div style=margin-top:16px>{{N}} file(s) changed:</div>
+<table><tr><th>file</th><th>state</th><th>+added</th><th>-removed</th><th>sha256 before</th><th>sha256 after</th></tr>
+{{ROWS}}</table>
+<div class=seal><b>AgentProof seal</b> — {{SIGNED}} steps signed (Ed25519, SHA-256 hash chain).<br>
+signing key: <code>{{PK}}</code><br>status (recorded): <b class=ok>{{OKLINE}}</b><br>
+<span class=wave>Re-verify this offline, independently:</span> <code>python agentproof_local.py verify {{LOG}}</code></div>
+<div style=margin-top:16px><b>Signed steps</b> <span id=chainsum class=h></span><div id=chain></div></div>
+<script id=proof type="application/json">{{CHAIN_JSON}}</script>
+<script>
+const PROOF=JSON.parse(document.getElementById('proof').textContent);
+const $=(id)=>document.getElementById(id);
+function b64d(s){const b=atob(s),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;}
+function hx(buf){return [...new Uint8Array(buf)].map(x=>x.toString(16).padStart(2,'0')).join('');}
+function cat(a,b){const u=new Uint8Array(a.length+b.length);u.set(a,0);u.set(b,a.length);return u;}
+async function sha(bytes){return hx(await crypto.subtle.digest('SHA-256',bytes));}
+async function runVerify(){
+ const vd=$('verdict'),out=$('chain');out.innerHTML='';vd.className='';
+ if(!window.crypto||!crypto.subtle){vd.textContent='Open this file in Chrome/Edge or Firefox (or over https) to verify it here. Meanwhile use the offline command below.';return;}
+ if(!PROOF.entries.length){vd.textContent='Proof was off for this session, so there is nothing to verify cryptographically here.';return;}
+ let edKey=null;try{edKey=await crypto.subtle.importKey('raw',b64d(PROOF.pub),{name:'Ed25519'},false,['verify']);}catch(e){edKey=null;}
+ const enc=new TextEncoder();let prev='genesis',allOk=true,nSig=0,n=0;
+ for(let i=0;i<PROOF.entries.length;i++){
+  const e=PROOF.entries[i],msg=b64d(e.c);
+  const eh=await sha(cat(msg,enc.encode(e.sig)));
+  const hashOk=eh===e.eh,chainOk=e.ph===prev;let sigOk=null;
+  if(edKey){try{sigOk=await crypto.subtle.verify({name:'Ed25519'},edKey,b64d(e.sig),msg);}catch(_){sigOk=null;}}
+  prev=e.eh;n++;if(sigOk===true)nSig++;if(!hashOk||!chainOk||sigOk===false)allOk=false;
+  const bad=(!hashOk||!chainOk||sigOk===false);
+  const d=document.createElement('div');d.className='step';
+  d.innerHTML=(bad?'<span class=badge style=color:#ff8a8a>&#10007;</span>':'<span class=badge style=color:#49e0a0>&#10003;</span>')+
+   ' '+e.t+' <span class=h>#'+e.eh.slice(0,12)+(chainOk?'':' chain-broken')+(hashOk?'':' hash-changed')+(sigOk===false?' bad-signature':'')+'</span>';
+  out.appendChild(d);
+ }
+ $('chainsum').textContent='('+n+' steps)';
+ if(allOk&&edKey&&nSig===n){vd.className='good';vd.textContent='\\u2713 Verified in your browser — all '+n+' steps were signed by this key, the chain is intact, and nothing was altered after signing.';}
+ else if(allOk&&!edKey){vd.className='good';vd.textContent='\\u2713 Chain intact and every entry hash matches ('+n+' steps). This browser cannot check Ed25519 signatures, so run the offline command below to confirm authorship.';}
+ else if(!allOk){vd.className='bad';vd.textContent='\\u2717 This receipt failed verification — at least one step was changed, reordered, or not signed by this key. Do not trust it.';}
+ else{vd.className='good';vd.textContent='\\u2713 '+n+' steps checked.';}
+}
+runVerify();
+</script>
+<div class=sub style=margin-top:18px>Every step above was signed as it happened; the chain proves the order and that nothing was edited after. It does not by itself prove an answer is correct.</div>
+"""
+
+
+def _receipt_chain(s):
+    """(pub_b64, [entries]) for the session's proof log. Each entry carries the EXACT canonical bytes that were
+    signed (base64), so a browser can re-hash them and Ed25519-verify them WITHOUT reproducing Python's JSON."""
+    import base64 as _b64
+    ap = s.proof._load() if getattr(s, "proof", None) else None
+    if not ap:
+        return "", []
+    try:
+        logp = s.proof.path()
+        if not os.path.isfile(logp):
+            return "", []
+        pub, out = ap.pub_b64(), []
+        with open(logp, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                sig, eh = e.get("signature"), e.get("entry_hash")
+                if not isinstance(sig, str) or not isinstance(eh, str):
+                    continue
+                msg = ap.canonical({k: v for k, v in e.items() if k not in ("signature", "entry_hash")})
+                out.append({"c": _b64.b64encode(msg).decode("ascii"), "sig": sig,
+                            "eh": eh, "ph": e.get("prev_hash", ""), "t": str(e.get("type", ""))})
+        return pub, out
+    except Exception:  # noqa: BLE001
+        return "", []
+
+
+def write_receipt(s, verified=None):
+    """Write a signed HTML receipt of this session's file changes. The page RE-VERIFIES the AgentProof chain in the
+    browser (Web Crypto: SHA-256 chain + Ed25519 signatures), so anyone can open it and confirm it. Returns (path, n)."""
+    rows = task_changes(s)
+    rdir = os.path.join(HOME, "receipts")
+    try:
+        os.makedirs(rdir, exist_ok=True)
+    except OSError:
+        return "", 0
+    path = os.path.join(rdir, s.id + ".html")
+    ver = s.proof.verify() if getattr(s, "proof", None) else None
+    trs = []
+    for p, before, after in rows:
+        rel = os.path.relpath(p, s.root) if os.path.abspath(p).startswith(os.path.abspath(s.root)) else p
+        add, rem = _diffcount(before, after)
+        state = "new file" if before is None else ("deleted" if after is None else "edited")
+        bsha = _sha256_bytes(before)[:16] if before is not None else "&mdash;"
+        asha = _sha256_bytes(after)[:16] if after is not None else "&mdash;"
+        trs.append(f"<tr><td class=f>{html.escape(rel)}</td><td>{state}</td><td class=g>+{add}</td><td class=r>-{rem}</td>"
+                   f"<td class=h>{bsha}</td><td class=h>{asha}</td></tr>")
+    pk = (ver[3][:24] + "…") if ver and len(ver) > 3 and ver[3] else "(unsigned)"
+    okline = ("chain verified ✓" if ver and ver[0] else ("chain CHANGED ✗" if ver else "proof off"))
+    if verified is not None:
+        okline += (" · work verified ✓" if verified else " · not verified")
+    pub, entries = _receipt_chain(s)
+    email = s.cfg.get("email") if getattr(s, "cfg", None) else ""
+    repl = {"{{SID}}": html.escape(s.id), "{{ENGINE}}": html.escape(ENGINE), "{{VER}}": html.escape(VERSION),
+            "{{WHEN}}": time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()),
+            "{{WHO}}": (" · for " + html.escape(str(email))) if email else "",
+            "{{N}}": str(len(rows)), "{{ROWS}}": ("".join(trs) or "<tr><td colspan=6>no file changes recorded</td></tr>"),
+            "{{SIGNED}}": str(s.proof.n if getattr(s, "proof", None) else 0), "{{PK}}": html.escape(pk),
+            "{{OKLINE}}": html.escape(okline), "{{LOG}}": html.escape(s.proof.path() if getattr(s, "proof", None) else ""),
+            "{{CHAIN_JSON}}": json.dumps({"pub": pub, "entries": entries}, separators=(",", ":"))}
+    htmltext = RECEIPT_HTML
+    for k, v in repl.items():        # CHAIN_JSON is last so its braces never collide with a {{TOKEN}}
+        htmltext = htmltext.replace(k, v)
+    try:
+        open(path, "w", encoding="utf-8").write(htmltext)
+    except OSError:
+        return "", 0
+    if getattr(s, "proof", None):
+        s.proof.sign("receipt", {"files": len(rows), "receipt_sha256": _sha(htmltext)})
+    return path, len(rows)
+
+
+def receipt_cmd(s):
+    path, n = write_receipt(s)
+    if not path:
+        print(GRAY("  no receipt written (nothing changed, or disk error)"))
+        return
+    print(OCEAN(DOT) + " " + BOLD("Signed receipt") + GRAY(f"   {n} file(s) · {s.proof.n if getattr(s, 'proof', None) else 0} signed steps"))
+    print(GRAY("  ⎿  ") + FOAM("file:///" + path.replace(os.sep, "/")) + GRAY("   (open it — it re-verifies itself in your browser)"))
+    if getattr(s, "proof", None):
+        print(GRAY("     re-verify offline: ") + DIM("python agentproof_local.py verify " + s.proof.path()))
+
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def signin_cmd(s, arg):
+    """Optional, LOCAL identity: ties this session's signed receipts to an email the user owns. Stored only in the
+    user's own ~/.ocean/config.json; it is NOT sent anywhere (a hosted account lookup is a separate server feature)."""
+    arg = (arg or "").strip()
+    if arg.lower() in ("out", "off", "forget"):
+        s.cfg.pop("email", None)
+        s.cfg["email_asked"] = True
+        save_cfg(s.cfg)
+        print(GRAY("  signed out — new receipts won't carry an email"))
+        return
+    if not arg:
+        cur = s.cfg.get("email")
+        print((GRAY("  signed in as ") + FOAM(cur)) if cur else
+              GRAY("  not signed in — /signin you@email.com  (optional; kept only on this machine)"))
+        return
+    if not _EMAIL_RE.match(arg):
+        print(GRAY("  that doesn't look like an email — use /signin you@email.com"))
+        return
+    s.cfg["email"] = arg
+    s.cfg["email_asked"] = True
+    save_cfg(s.cfg)
+    print(OCEAN(DOT) + " " + BOLD("Signed in") + GRAY("  as ") + FOAM(arg)
+          + GRAY("  · your signed receipts now carry this so you can prove they're yours (kept on this machine only)"))
+
+
+def maybe_ask_email(s):
+    """A one-time, skippable first-run prompt (owner 2026-12-12: 'first have users sign up with their email'). Only on a
+    real terminal, never for -p/quiet runs or tests; Enter skips it forever. Nothing is sent anywhere."""
+    if os.environ.get("OCEAN_HOME") or getattr(s, "quiet", False) or not TTY or not sys.stdin.isatty():
+        return
+    if s.cfg.get("email") or s.cfg.get("email_asked"):
+        return
+    try:
+        print(GRAY("  Optional: enter your email to tie your ") + FOAM("signed receipts") + GRAY(" to you — kept on THIS machine, not sent. Enter to skip."))
+        a = input("    " + OCEAN("email › ")).strip()
+    except (EOFError, KeyboardInterrupt):
+        a = ""
+    s.cfg["email_asked"] = True
+    if a and _EMAIL_RE.match(a):
+        s.cfg["email"] = a
+        print(GRAY("  thanks — signed in as ") + FOAM(a) + GRAY("  (/signout to remove)"))
+    elif a:
+        print(GRAY("  that didn't look like an email; skipped — you can /signin later."))
+    save_cfg(s.cfg)
+
+
+# ================================================================ v5.4 Proof-of-Edge (/edge): the first slice of the
+# signed market edge engine. It GATES a strategy's real FORWARD stats by a Harvey-Law-style rule and signs the verdict.
+# It never invents numbers and never trades — ARM means only "eligible for a MIN-SIZE live arm with a kill rule, owner-tap".
+def edge_gate(stats, pf_min=1.3, min_trades=30, dd_cap=0.35):
+    """-> a decision dict over a strategy's forward stats. ARM only when the edge is real (PF>=bar), positive-EV where
+    known, forward-validated, downside-bounded, and backed by enough trades; else HOLD with the exact failing reasons."""
+    name = str(stats.get("name") or stats.get("strategy") or "unnamed")
+    trades = int(stats.get("trades") or stats.get("n") or 0)
+    pf = stats.get("profit_factor")
+    gp, gl = stats.get("gross_profit"), stats.get("gross_loss")
+    if pf is None and gp is not None and gl not in (None, 0):
+        try:
+            pf = float(gp) / abs(float(gl))
+        except (TypeError, ValueError, ZeroDivisionError):
+            pf = None
+    pf = None if pf is None else float(pf)
+    ev = stats.get("ev_per_trade")
+    ev = None if ev is None else float(ev)
+    window = stats.get("forward_window") or stats.get("window") or stats.get("forward")
+    dd = stats.get("max_drawdown")
+    passed, reasons = [], []
+    (passed if trades >= min_trades else reasons).append(
+        f"forward evidence: {trades} trades {'>=' if trades >= min_trades else '<'} {min_trades} min")
+    if pf is None:
+        reasons.append("no profit factor (give profit_factor, or gross_profit + gross_loss)")
+    else:
+        (passed if pf >= pf_min else reasons).append(f"profit factor {pf:.2f} {'>=' if pf >= pf_min else '<'} {pf_min}")
+    if ev is not None:
+        (passed if ev > 0 else reasons).append(f"EV/trade {ev:+.4f} {'>' if ev > 0 else '<='} 0")
+    (passed if window else reasons).append("forward-validated (has a forward window)" if window
+                                           else "NOT forward-validated — no forward window given")
+    if dd is not None:
+        try:
+            dd = float(dd)
+            (passed if dd <= dd_cap else reasons).append(
+                f"max drawdown {dd:.2f} {'<=' if dd <= dd_cap else '>'} {dd_cap} cap")
+        except (TypeError, ValueError):
+            reasons.append("max_drawdown is not a number")
+    return {"name": name, "decision": "ARM" if not reasons else "HOLD", "pf": pf, "ev": ev, "trades": trades,
+            "window": window, "dd": dd, "passed": passed, "reasons": reasons, "pf_min": pf_min, "min_trades": min_trades}
+
+
+EDGE_HTML = """<!doctype html><meta charset=utf-8><title>Ocean Code Proof-of-Edge %(name)s</title>
+<style>body{background:#061018;color:#cfe8f5;font:14px/1.5 ui-monospace,Consolas,monospace;margin:0;padding:28px}
+h1{font-size:20px;color:#7fdfff;margin:0 0 2px}.sub{color:#5b7e92;margin-bottom:18px}
+table{border-collapse:collapse;width:100%%;margin:14px 0}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #12303f}
+th{color:#7fdfff}.f{color:#e8f6ff}.g{color:#49e0a0}.r{color:#ff8a8a}.h{color:#5b7e92;font-size:12px}
+.seal{background:#0b1c28;border:1px solid #12303f;border-radius:10px;padding:14px 16px;margin-top:18px}
+.arm{color:#49e0a0;font-weight:700}.hold{color:#ffcf6b;font-weight:700}code{color:#9fd9ef}.wave{color:#2a6b86}</style>
+<h1>&#8767; Ocean Code — Proof-of-Edge</h1>
+<div class=sub>Omega Software · v%(ver)s · %(when)s · strategy <b class=f>%(name)s</b></div>
+<div>Gate verdict: <span class="%(cls)s">%(decision)s</span> &nbsp;<span class=h>(PF&nbsp;bar %(pfmin)s · min&nbsp;%(mintr)s trades)</span></div>
+<table><tr><th>metric</th><th>value</th></tr>%(metrics)s</table>
+<div><b>Checks</b></div><table>%(checks)s</table>
+<div class=seal><b>AgentProof seal</b> — signed verdict (Ed25519, SHA-256 hash chain).<br>
+signing key: <code>%(pk)s</code><br>status: <b>%(okline)s</b><br>
+stats fingerprint: <code>%(statsha)s</code><br>
+<span class=wave>Re-verify this offline, independently:</span> <code>python agentproof_local.py verify %(log)s</code></div>
+<div class=sub style=margin-top:18px>This gates the FORWARD numbers it was given; it does not re-run the backtest. ARM means only: eligible for a
+<b>minimum-size</b> live arm <b>with a kill rule</b>, and requires the owner's go. It does not place any trade.</div>
+"""
+
+
+def edge_cmd(s, arg=""):
+    """/edge <stats.json> — gate a strategy's FORWARD stats and write a signed, re-verifiable Proof-of-Edge receipt."""
+    arg = (arg or "").strip().strip('"')
+    if not arg:
+        print(OCEAN("  /edge <stats.json>") + GRAY(" — signed Proof-of-Edge gate over a strategy's FORWARD results"))
+        print(GRAY('    stats.json fields: name, trades, profit_factor (or gross_profit+gross_loss),'))
+        print(GRAY('      optional: ev_per_trade, forward_window, max_drawdown'))
+        print(GRAY('    example: ') + DIM('{"name":"C3-flow-b1","trades":84,"profit_factor":1.52,"ev_per_trade":0.013,"forward_window":"21d","max_drawdown":0.19}'))
+        return
+    if not os.path.isfile(arg):
+        print(YEL("  no such file: " + arg + "  — pass a JSON file of a strategy's FORWARD stats.")); return
+    try:
+        raw = open(arg, encoding="utf-8").read()
+        stats = json.loads(raw)
+    except (OSError, ValueError) as e:
+        print(RED("  can't read JSON: " + str(e)[:140])); return
+    if not isinstance(stats, dict):
+        print(RED("  the stats file must be a JSON object (one strategy).")); return
+    g = edge_gate(stats, float(s.cfg.get("edge_pf_min", 1.3)), int(s.cfg.get("edge_min_trades", 30)))
+    col = GREEN if g["decision"] == "ARM" else YEL
+    pf = f"{g['pf']:.2f}" if g["pf"] is not None else "—"
+    ev = f"{g['ev']:+.4f}" if g["ev"] is not None else "—"
+    print(OCEAN(DOT) + " " + BOLD("Proof-of-Edge") + GRAY(" · ") + BOLD(g["name"]))
+    print("  gate: " + col(BOLD(g["decision"])) + GRAY(f"   PF {pf} · {g['trades']} trades · EV {ev} · window {g['window'] or '—'}"))
+    for p in g["passed"]:
+        print(GREEN("    ✓ ") + GRAY(p))
+    for r in g["reasons"]:
+        print(YEL("    ✗ ") + GRAY(r))
+    statsha = _sha(json.dumps(stats, sort_keys=True))
+    rec = s.proof.sign("proof_of_edge", {"name": g["name"], "decision": g["decision"], "pf": g["pf"],
+                                         "trades": g["trades"], "stats_sha256": statsha}) if getattr(s, "proof", None) else None
+    ver = s.proof.verify() if getattr(s, "proof", None) else None
+    pk = (ver[3][:24] + "…") if ver and len(ver) > 3 and ver[3] else "(unsigned)"
+    okline = ("chain verified ✓" if ver and ver[0] else ("chain CHANGED ✗" if ver else "proof off"))
+    metrics = "".join(f"<tr><td class=h>{html.escape(k)}</td><td class=f>{html.escape(str(v))}</td></tr>"
+                      for k, v in [("decision", g["decision"]), ("profit factor", pf), ("trades", g["trades"]),
+                                   ("EV/trade", ev), ("forward window", g["window"] or "—"),
+                                   ("max drawdown", g["dd"] if g["dd"] is not None else "—")])
+    checks = "".join(f"<tr><td class=g>✓</td><td class=f>{html.escape(p)}</td></tr>" for p in g["passed"]) \
+        + "".join(f"<tr><td class=r>✗</td><td class=f>{html.escape(r)}</td></tr>" for r in g["reasons"])
+    htmltext = EDGE_HTML % {"ver": html.escape(VERSION), "when": time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()),
+                            "name": html.escape(g["name"]), "decision": g["decision"],
+                            "cls": "arm" if g["decision"] == "ARM" else "hold", "pfmin": g["pf_min"], "mintr": g["min_trades"],
+                            "metrics": metrics, "checks": checks, "pk": html.escape(pk), "okline": html.escape(okline),
+                            "statsha": html.escape(statsha[:32]), "log": html.escape(s.proof.path() if getattr(s, "proof", None) else "")}
+    rdir = os.path.join(HOME, "receipts")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", g["name"])[:40]
+    path = os.path.join(rdir, getattr(s, "id", "edge") + "-edge-" + safe + ".html")
+    try:
+        os.makedirs(rdir, exist_ok=True)
+        open(path, "w", encoding="utf-8").write(htmltext)
+        print(GRAY("  ⎿  signed Proof-of-Edge receipt: ") + FOAM("file:///" + path.replace(os.sep, "/")))
+        if getattr(s, "proof", None):
+            print(GRAY("     re-verify offline: ") + DIM("python agentproof_local.py verify " + s.proof.path()))
+    except OSError as e:
+        print(YEL("  (verdict signed; couldn't write the HTML: " + str(e)[:80] + ")"))
+    print(GRAY("  note: gates the forward numbers you gave; it does not re-run the backtest. ARM = eligible for a")
+          + GRAY(" MIN-SIZE live arm with a kill rule, owner-tap required. It places no trade."))
+
+
+# ================================================================ v5.0 lesson-aware pre-flight — before acting, surface
+# what WORKED and what to AVOID from past sessions, so a task starts informed instead of repeating a known mistake.
+def preflight_lessons(query, budget=800):
+    """-> (text to SHOW the user, text to INJECT as 'avoid' into the task). Either may be ''."""
+    worked, _ids = recall(query, budget=budget)
+    allrows, _kept = learn_rows()
+    q = _terms(query)
+    avoid, seen = [], set()
+    for r in allrows or []:
+        meta = r.get("meta", {}) or {}
+        src = str(meta.get("source", "")) + " " + str(meta.get("teacher", ""))
+        is_fail = ("antipattern" in src) or ("fail" in src.lower()) or (meta.get("verified") is False and (meta.get("rating") or 0) <= 0)
+        if not is_fail:
+            continue
+        users = [m["content"] for m in r.get("messages", []) if m.get("role") == "user"]
+        if not users or len(q & _terms(users[0])) < 2:
+            continue
+        lesson = ""
+        for m in r["messages"]:
+            if m.get("role") in ("system", "assistant") and m.get("content"):
+                lesson = m["content"]
+        lesson = re.sub(r"\s+", " ", lesson).strip()
+        if not lesson or lesson[:70] in seen:
+            continue
+        seen.add(lesson[:70])
+        avoid.append("- " + lesson[:180])
+        if len(avoid) >= 3:
+            break
+    show, avoidtext = [], ""
+    if worked:
+        show.append(FOAM("what worked before:") + "\n" + GRAY(worked[:600]))
+    if avoid:
+        avoidtext = "AVOID — these approaches failed in past sessions:\n" + "\n".join(avoid)
+        show.append(RED("avoid (past mistakes):") + "\n" + GRAY("\n".join(avoid)[:500]))
+    return ("\n".join(show), avoidtext)
+
+
 EGGS = [(re.compile(r"(?i)^\s*sudo\s+make\s+me\s+a\s+sandwich\W*$"), "  🥪 Nice try. Even Shadow doesn't get sudo here. (danger gate: held)"),
         (re.compile(r"(?i)^\s*(hello|hi|hey)\s+shadow\W*$"), "  ┃ SHADOW: I see you, operator. The rain is falling. Get to work."),
         (re.compile(r"(?i)^\s*(who\s+made\s+you|who\s+built\s+you)\W*$"),
@@ -4362,6 +5586,173 @@ def _roadmap_path(root):
     return os.path.join(HOME, "roadmap", hashlib.sha256(root.encode()).hexdigest()[:12] + ".json")
 
 
+def reflexes_cmd(s, arg=""):
+    """/reflexes — show the fixes Ocean Code has taught itself (v5.7 reflex memory); forget one or clear them all."""
+    arg = (arg or "").strip()
+    rows = fix_all()
+    low = arg.lower()
+    if low == "clear":
+        try:
+            if os.path.isfile(_fix_path()):
+                os.remove(_fix_path())
+        except OSError:
+            pass
+        print(OCEAN(DOT) + " " + BOLD("reflexes cleared") + GRAY(f"  ({len(rows)} forgotten)"))
+        return
+    if low.startswith("forget"):
+        parts = arg.split(None, 1)
+        if len(parts) < 2 or not parts[1].strip().isdigit():
+            print(YEL("  usage: /reflexes forget <number from the list>"))
+            return
+        i = int(parts[1].strip()) - 1
+        if 0 <= i < len(rows):
+            fix_forget(rows[i].get("sig"))
+            print(GRAY("  forgot reflex #" + str(i + 1)))
+        else:
+            print(YEL("  no reflex #" + parts[1].strip()))
+        return
+    if not rows:
+        print(GRAY("  no reflexes yet — Ocean Code records a fix the first time it gets PAST an error, then reuses it."))
+        return
+    print(OCEAN(DOT) + " " + BOLD("Reflexes") + GRAY(f"  {len(rows)} self-learned fix(es) · it surfaces these automatically when the error returns"))
+    for i, d in enumerate(rows[:40], 1):
+        sig = (d.get("sig") or "")[:66]
+        fix = (d.get("fix") or "")[:84]
+        print(GRAY(f"  {i:>2}. ") + YEL("x" + str(int(d.get("n", 1))) + " ") + DIM(sig) + GRAY("  ->  ") + FOAM(fix))
+    print(GRAY("  /reflexes forget <n> to drop one · /reflexes clear to wipe · they also feed the nightly teacher"))
+
+
+def context_stats(msgs, ctx, budget_chars, tokens_in, tokens_out):
+    """Pure meter math for /context (P6): how full the model's working window is, and the session token total.
+    Tokens are estimated at ~4 chars each (same ratio the fit()/budget() path uses)."""
+    used_chars = sum(len((m.get("content") or "")) for m in msgs)
+    budget_chars = max(1, int(budget_chars))
+    return {
+        "ctx": int(ctx),
+        "used_tok": used_chars // 4,
+        "budget_tok": max(1, budget_chars // 4),
+        "pct": min(100, int(used_chars * 100 / budget_chars)),
+        "session_tok": int(tokens_in) + int(tokens_out),
+        "in": int(tokens_in), "out": int(tokens_out),
+        "msgs": len(msgs),
+    }
+
+
+def context_cmd(s):
+    """/context (alias /tokens) — P6: a live meter of the model's working window and this session's token use, so nothing
+    silently shrinks. Claude Code auto-compacts and only references big files; here you SEE the fill and control /compact."""
+    try:
+        _k, ep, _w = s.brains.resolve(s.brain)
+    except Exception:                                    # noqa: BLE001  — show something even if routing is mid-setup
+        ep = {"ctx": 4096, "max_tokens": 1024, "label": s.brain}
+    st = context_stats(s.msgs, ep.get("ctx", 4096), s.budget(ep), s.tokens.get("in", 0), s.tokens.get("out", 0))
+    cells = 24
+    fill = min(cells, round(st["pct"] * cells / 100))
+    col = GREEN if st["pct"] < 60 else (YEL if st["pct"] < 85 else RED)
+    bar = col("█" * fill) + GRAY("░" * (cells - fill))
+    print(OCEAN("  context ") + GRAY("· brain ") + (ep.get("label") or s.brain))
+    print("  [" + bar + "] " + col(f"{st['pct']}%") + GRAY(f"  ~{st['used_tok']} / ~{st['budget_tok']} tokens kept"
+          + f"  · window {st['ctx']}"))
+    print(GRAY(f"  session: {st['session_tok']} tokens  (in {st['in']} · out {st['out']})  ·  {st['msgs']} messages"))
+    if st["pct"] >= 85:
+        print(YEL("  ⚠ nearly full — /compact to summarize (you keep control), or /clear to start fresh"))
+
+
+VOICE_LANGS = {                                          # name/code -> (culture prefix for the voice, display name)
+    "english": ("en", "English"), "en": ("en", "English"),
+    "spanish": ("es", "Spanish"), "es": ("es", "Spanish"), "espanol": ("es", "Spanish"),
+    "french": ("fr", "French"), "fr": ("fr", "French"), "francais": ("fr", "French"),
+    "german": ("de", "German"), "de": ("de", "German"), "deutsch": ("de", "German"),
+    "italian": ("it", "Italian"), "it": ("it", "Italian"),
+    "portuguese": ("pt", "Portuguese"), "pt": ("pt", "Portuguese"),
+    "japanese": ("ja", "Japanese"), "ja": ("ja", "Japanese"),
+    "chinese": ("zh", "Chinese"), "zh": ("zh", "Chinese"), "mandarin": ("zh", "Chinese"),
+    "korean": ("ko", "Korean"), "ko": ("ko", "Korean"),
+    "russian": ("ru", "Russian"), "ru": ("ru", "Russian"),
+    "arabic": ("ar", "Arabic"), "ar": ("ar", "Arabic"),
+    "hindi": ("hi", "Hindi"), "hi": ("hi", "Hindi"),
+    "dutch": ("nl", "Dutch"), "nl": ("nl", "Dutch"),
+    "polish": ("pl", "Polish"), "pl": ("pl", "Polish"),
+}
+
+
+def resolve_lang(tok):
+    """A language token -> (culture_prefix_or_None, display_name). Unknown words are used as the language name with the
+    default voice, so '/voice swahili ...' still translates even without a Swahili voice installed."""
+    t = (tok or "").strip().lower()
+    if t in VOICE_LANGS:
+        return VOICE_LANGS[t]
+    if 2 <= len(t) <= 3 and t.isalpha():
+        return (t, t.upper())
+    return (None, (tok or "").strip().title() or "English")
+
+
+def translate_to(s, text, display):
+    """Translate text into the named language with the current brain. Returns '' if no brain answers."""
+    sysmsg = ("You are a professional translator. Translate the user's message into " + display + ". "
+              "Reply with ONLY the translation — no quotes, no romanization, no explanation, no extra words.")
+    return (s._side_call(sysmsg, text, 500) or "").strip()
+
+
+def voice_cmd(s, arg=""):
+    """/voice <language> [text] — language to language. With text: translate it and speak it in that language's voice.
+    Without text: if a mic is available, speak and hear each line back translated; otherwise type '/voice <lang> <text>'."""
+    parts = (arg or "").split(None, 1)
+    if not parts:
+        langs = "english · spanish · french · german · italian · portuguese · japanese · chinese · korean · russian · arabic · hindi"
+        print(OCEAN("  /voice") + GRAY(" — language to language, spoken aloud (offline voice on Windows)"))
+        print(GRAY("    /voice spanish how do I open a file in python   ") + DIM("translate that line and say it in Spanish"))
+        print(GRAY("    /voice japanese                                 ") + DIM("live: speak, hear it back in Japanese (needs a mic)"))
+        print(GRAY("    languages: ") + langs)
+        return
+    culture, display = resolve_lang(parts[0])
+    text = parts[1].strip() if len(parts) > 1 else ""
+    if text:
+        tr = translate_to(s, text, display)
+        if not tr:
+            print(YEL("  no translation came back (no brain answered — try /brain auto).")); return
+        print(OCEAN("  ◆ " + display + ": ") + BOLD(tr))
+        if OT is not None and hasattr(OT, "speak"):
+            OT.speak(tr, lang=culture)
+        if s.proof.on:
+            s.proof.sign("voice", {"to": display, "chars": len(text)})
+        return
+    # no text: live speak-and-hear-back loop if a mic engine is available, else set the target and explain
+    if os.name != "nt" or OT is None or not hasattr(OT, "voice_start"):
+        print(FOAM("  voice target: " + display) + GRAY("  — type:  /voice " + parts[0] + " <text>  to translate and hear it."))
+        return
+    proc = OT.voice_start()
+    if proc is None:
+        print(RED("  couldn't start the mic; type:  /voice " + parts[0] + " <text>")); return
+    print(OCEAN("  ◆ ") + f"Speak — I'll say it back in {display}. " + GRAY("Say \"stop\" or press Ctrl+C to end."))
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if line in ("__NO_SPEECH__", "__NO_MIC__"):
+                print(YEL("  no mic/speech engine; type:  /voice " + parts[0] + " <text>")); break
+            if not line.startswith("__HEARD__"):
+                continue
+            heard = line[len("__HEARD__"):].strip()
+            if not heard:
+                continue
+            print("\n" + OCEAN("  ❯ you: ") + BOLD(heard))
+            if re.search(r"(?i)\b(stop|stop talking|that's all|end)\b", heard):
+                break
+            tr = translate_to(s, heard, display)
+            if tr:
+                print(OCEAN("  ◆ " + display + ": ") + BOLD(tr))
+                if hasattr(OT, "speak"):
+                    OT.speak(tr, lang=culture, wait=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    print(GRAY("  🎙  voice translate stopped."))
+
+
 def talk_cmd(s, arg=""):
     """/talk: speak instead of type. Uses Windows' built-in offline speech recognizer; shows each phrase it hears on
     screen in real time and runs it as a request. Say 'stop talking' (or Ctrl+C) to end."""
@@ -4375,6 +5766,10 @@ def talk_cmd(s, arg=""):
     if proc is None:
         print(RED("  couldn't start the voice engine."))
         return
+    intro = "Hi, I'm Ocean Code, your voice coding agent. I'm listening. Tell me what to build."
+    print("\n" + OCEAN("  ◆ Ocean Code: ") + intro)
+    if hasattr(OT, "speak"):
+        OT.speak(intro, wait=True)                       # introduce itself out loud before it starts listening
     print(FOAM("  🎙  listening…") + GRAY("  speak naturally · say \"stop talking\" or press Ctrl+C to stop"))
     try:
         for line in proc.stdout:
@@ -4393,8 +5788,16 @@ def talk_cmd(s, arg=""):
             print("\n" + OCEAN("  ❯ you said: ") + BOLD(heard))      # put what it picked up on the screen
             if re.search(r"(?i)\b(stop talking|stop listening|end talk|that's all)\b", heard):
                 print(GRAY("  🎙  stopped listening."))
+                if hasattr(OT, "speak"):
+                    OT.speak("Okay, stopping. Talk to you soon.")
                 break
-            (s.super_turn if s.super_on else s.turn)(heard)
+            ans = (s.super_turn if s.super_on else s.turn)(heard)
+            if ans and hasattr(OT, "speak"):
+                spoken = re.sub(r"```.*?```", " (code shown on screen) ", ans, flags=re.S)   # don't read code aloud
+                spoken = re.sub(r"\s+", " ", spoken).strip()[:400]
+                if spoken:
+                    print(OCEAN("  ◆ Ocean Code speaks the answer…"))
+                    OT.speak(spoken, wait=True)
     except KeyboardInterrupt:
         print(GRAY("\n  🎙  stopped listening."))
     finally:
@@ -4402,6 +5805,36 @@ def talk_cmd(s, arg=""):
             proc.terminate()
         except Exception:  # noqa: BLE001
             pass
+
+
+def teacher_cmd(s, arg=""):
+    """/teacher [learn] [N]: the Ocean Blue teacher reads Ocean Code's own transcripts, critiques each answer, and
+    (with 'learn') mines the failures into training lessons. 'learn push' also sends them to the trainer."""
+    try:
+        import ocean_teacher as OTE
+    except Exception as e:  # noqa: BLE001
+        print(YEL("  teacher needs ocean_teacher.py next to ocean_code.py: " + str(e)[:120]))
+        return
+    a = (arg or "").split()
+    learn = "learn" in a
+    push = "push" in a
+    n = next((int(x) for x in a if x.isdigit()), 20)
+    reviews = OTE.critique(OTE.load_sessions(n, None), s.cfg, use_model=True)
+    for rev in reviews:
+        OTE._jl_add(OTE.REVIEW_PATH, dict(rev, reviewed_at=round(time.time())))
+    OTE.report(reviews)
+    if s.proof:
+        s.proof.sign("teacher_review", {"sessions": len(reviews),
+                                        "avg": round(sum((r.get("teacher_score") if r.get("teacher_score") is not None
+                                                          else r["det_score"]) for r in reviews) / max(1, len(reviews)))})
+    if learn:
+        ids = OTE.mine_lessons(reviews, OTE.load_sessions(n, None))
+        print(DIM(f"  kept {len(ids)} lesson(s) in {LEARN_DIR}") + (DIM(" (self-distilled from your transcripts)") if ids else ""))
+        if push and ids:
+            print(DIM("  pushing to the trainer…"))
+            print("   ", learn_push(s.cfg))
+        elif ids:
+            print(DIM("  /teacher learn push  sends them to research (a live cross-host write)"))
 
 
 def roadmap_cmd(s, arg=""):
@@ -4674,6 +6107,14 @@ def undo_cmd(s, arg):
                   + GRAY("  (new file)" if not c["existed"] else ""))
         print()
         return
+    if arg == "task":                                   # v5.0: undo EVERY change from the most recent task at once
+        last = max((c.get("turn", 0) for c in cps), default=0)
+        pick = [c for c in cps if c.get("turn", 0) == last]
+        done = checkpoint_restore(pick)
+        print(OCEAN(DOT) + " " + BOLD("Undo task") + GRAY(f"   put back {len(done)} file(s) from the last task"))
+        s.msgs.append({"role": "user", "content": f"NOTE: the user undid the last task's {len(done)} file change(s); those files are "
+                                                  "back to their earlier state. Re-read them before changing them again."})
+        return
     k = int(arg) if arg.isdigit() else 1
     done = checkpoint_restore(cps[-k:])
     for c in done:
@@ -4711,8 +6152,8 @@ def model_state(s, key):
         return "ready", GREEN("● ready")
     if time.time() < s.brains.stuck_until.get(key, 0):
         return "skipped", YEL("● failed recently, skipped for now")
-    if key == "claude":
-        return ("ready", GREEN("● key set")) if s.brains.ready("claude") else ("needs key", YEL("○ needs an Anthropic API key"))
+    if b.get("provider") == "anthropic":                 # v6.3: claude + claude-opus + claude-sonnet all key-gated
+        return ("ready", GREEN("● key set")) if s.brains.ready(key) else ("needs key", YEL("○ needs an Anthropic API key"))
     if key == "cloud":
         return ("ready", GREEN("● license active")) if s.brains.ready("cloud") else ("needs key", YEL("○ needs a license key (/key)"))
     if key == "free":
@@ -5054,6 +6495,10 @@ def repl(s):
         hud.draw(s)
     welcome(s)
     try:
+        maybe_ask_email(s)                    # v6.3 (b2): one-time, skippable email sign-up; nothing is sent
+    except Exception as e:  # noqa: BLE001
+        print(DIM(f"  (sign-in skipped: {e})"))
+    try:
         boot_learn(s)                         # v3.1: snapshot the infra + load prior-session learning
     except Exception as e:  # noqa: BLE001
         print(DIM(f"  (boot-learn skipped: {e})"))
@@ -5143,7 +6588,7 @@ def repl(s):
                 s.id = time.strftime("%Y%m%d-%H%M%S")
                 print(DIM("  fresh start"))
             elif cmd == "/brain":
-                if arg in ("free", "fast", "max", "claude", "auto"):
+                if arg in ("free", "fast", "max", "claude", "claude-opus", "claude-sonnet", "claude-code", "auto"):
                     s.brain = arg
                     s.cfg["brain"] = arg
                     save_cfg(s.cfg)
@@ -5173,6 +6618,52 @@ def repl(s):
                 else:
                     k = cb.get("api_key") or ""
                     print(GRAY("  license: ") + (FOAM(k[:8] + "…") if k else GRAY("none · buy Premium: https://buy.stripe.com/7sY8wOdf14t7bVx2JOa7E3p, then /key ocx_...")))
+            elif cmd == "/login":
+                # Sign in to Claude Code so the claude-code brain runs Opus on YOUR subscription ($0 marginal).
+                # Official flow only: `claude setup-token` gives a link, you approve it, it hands back a token that is
+                # kept on THIS machine. We never log in for you and never read any saved-password store.
+                exe = claude_exe(s.cfg)
+                cc = s.cfg["brains"].setdefault("claude-code", default_cfg()["brains"]["claude-code"])
+                tok = (arg or "").strip()
+                m = OAUTH_RE.search(tok)
+                if m:                                                  # user pasted a token back
+                    token = m.group(0)
+                    cc["oauth_token"] = token
+                    s.brain = s.cfg["brain"] = "claude-code"
+                    save_cfg(s.cfg)
+                    print(GREEN("  ⎿ Claude Code token saved on this machine") + GRAY(" · ") + FOAM("brain → claude-code")
+                          + GRAY(" · Opus on your subscription, $0 marginal · /logout to remove"))
+                    print(GRAY("  Try it: ask me to do something, or type a quick prompt. If it says \"not signed in\", run /login with no token."))
+                elif tok:
+                    print(RED("  a Claude Code token looks like sk-ant-oat…  Paste just the token:  /login sk-ant-oat..."))
+                elif not exe:
+                    print(RED("  the Claude Code CLI isn't on PATH. Install it first (npm i -g @anthropic-ai/claude-code), then /login.")
+                          + GRAY("\n  Or use the metered API instead:  /brain claude-opus  (needs an Anthropic API key)."))
+                else:                                                  # start the official sign-in
+                    print(FOAM("  Claude Code sign-in") + GRAY(" — a link opens, you approve it, it gives you a token.\n")
+                          + GRAY("  It is saved on THIS machine only and used to run Opus on your own subscription.\n")
+                          + GRAY("  Opening the login now (or run it yourself any time: ") + DIM("claude setup-token") + GRAY(")…\n"))
+                    try:
+                        subprocess.run([exe, "setup-token"], timeout=900)   # inherits the terminal: shows the link + takes the paste
+                        s.brain = s.cfg["brain"] = "claude-code"
+                        save_cfg(s.cfg)
+                        print(GREEN("  ⎿ done — brain → claude-code.")
+                              + GRAY(" If it printed a token you'd like Ocean Code to hold itself, paste it:  /login sk-ant-oat..."))
+                    except FileNotFoundError:
+                        print(RED("  couldn't launch the Claude Code CLI."))
+                    except subprocess.TimeoutExpired:
+                        print(RED("  the sign-in timed out. Try again, or run it yourself: claude setup-token"))
+                    except Exception as e:  # noqa: BLE001
+                        print(RED(f"  couldn't run the sign-in ({type(e).__name__}). Run it yourself: claude setup-token, then /login <token>"))
+            elif cmd == "/logout":
+                cc = s.cfg["brains"].get("claude-code", {})
+                had = bool(cc.get("oauth_token"))
+                cc["oauth_token"] = ""
+                if s.brain == "claude-code":
+                    s.brain = s.cfg["brain"] = "auto"
+                save_cfg(s.cfg)
+                print(DIM("  removed the Claude Code token Ocean Code was holding." if had
+                          else "  Ocean Code wasn't holding a token. (To end the claude CLI's own session, run: claude /logout)"))
             elif cmd == "/version":
                 print(f"  Ocean Code {VERSION}")
             elif cmd in ("/rain", "/matrix"):
@@ -5202,6 +6693,16 @@ def repl(s):
                 probe_cmd(s.cfg, arg, open_html=True)
             elif cmd == "/talk":
                 talk_cmd(s, arg)
+            elif cmd == "/voice":
+                voice_cmd(s, arg)
+            elif cmd in ("/context", "/tokens"):
+                context_cmd(s)
+            elif cmd == "/reflexes":
+                reflexes_cmd(s, arg)
+            elif cmd == "/edge":
+                edge_cmd(s, arg)
+            elif cmd == "/teacher":
+                teacher_cmd(s, arg)
             elif cmd == "/roadmap":
                 roadmap_cmd(s, arg)
             elif cmd == "/wink":
@@ -5214,6 +6715,29 @@ def repl(s):
                 review_cmd(s, arg)
             elif cmd in ("/where", "/me"):
                 where_cmd(s, arg)
+            elif cmd == "/receipt":
+                receipt_cmd(s)
+            elif cmd in ("/tools", "/omega"):
+                if not MT:
+                    print("your Omega lab isn't loaded (ocean_mytools.py missing)")
+                elif cmd == "/omega" and arg.strip():
+                    print(MT.TOOLS["omega"]({"name": arg.split()[0]}))   # run one lab tool directly, e.g. /omega gpu
+                else:
+                    print(MT._catalog())
+            elif cmd == "/copy":
+                copy_cmd(s, arg)
+            elif cmd == "/expand":
+                expand_cmd(s, arg)
+            elif cmd in ("/signin", "/signup"):
+                signin_cmd(s, arg)
+            elif cmd == "/signout":
+                signin_cmd(s, "out")
+            elif cmd == "/thrifty":
+                if arg in ("on", "off"):
+                    s.cfg["thrifty"] = arg == "on"
+                    save_cfg(s.cfg)
+                print(DIM("  thrifty (cheap-first): ") + (GREEN("ON") if s.cfg.get("thrifty", True) else DIM("off"))
+                      + DIM("  · auto starts on your free/local brain; escalates to a stronger one only on a failing step"))
             elif cmd == "/undo":
                 undo_cmd(s, arg)
             elif cmd == "/rewind":
@@ -5228,6 +6752,24 @@ def repl(s):
                     set_model(s, arg)
                 else:
                     models_table(s)
+            elif cmd == "/health":
+                if arg == "clear":
+                    s.brains.stuck_until.clear()
+                    s.brains._park_why.clear()
+                    s.brains._save_health()
+                    print(DIM("  all brains un-parked"))
+                else:
+                    now = time.time()
+                    parked = [(n, u) for n, u in s.brains.stuck_until.items() if u > now]
+                    if not parked:
+                        print(DIM("  no brains parked — all clear"))
+                    else:
+                        for n, u in sorted(parked, key=lambda x: -x[1]):
+                            left = int(u - now)
+                            span = (str(left // 3600) + "h" + ("%02d" % (left % 3600 // 60)) + "m") if left >= 3600 else (str(left // 60) + "m" + ("%02d" % (left % 60)) + "s")
+                            why = s.brains._park_why.get(n, "")
+                            print(YEL("  ● ") + FOAM(("%-14s" % n)) + DIM("parked " + span + (" · " + why if why else "")))
+                        print(DIM("  /health clear to un-park now (or drop in a fresh key — that voids a key-based park)"))
             elif cmd == "/super":
                 if arg in ("on", "off"):
                     s.super_on = arg == "on"
@@ -5296,40 +6838,13 @@ def repl(s):
                     for n, why in sk:
                         print(DIM(f"     skipped {n}: {why}"))
                     s.msgs[0]["content"] = system_prompt(s.root, True, with_map=bool(s.cfg.get("repo_map", True)))
-            elif cmd == "/skill":
-                parts = arg.split(None, 1)
-                sub = parts[0] if parts else ""
-                if sub == "install" and len(parts) > 1:
-                    result, err = skill_install(parts[1])
-                    if err:
-                        print(RED("  ⎿ ✗ " + err))
-                    else:
-                        skill_name, desc, sha = result
-                        print(GREEN(f"  ⎿ installed '{skill_name}'") + DIM(f"  {desc[:80]}  ·  {parts[1]}@{sha}"))
-                        s.msgs[0]["content"] = system_prompt(s.root, True, with_map=bool(s.cfg.get("repo_map", True)))
-                elif sub == "list" or not sub:
-                    sk = find_skills(s.root)
-                    if not sk:
-                        print(DIM("  no skills installed  ·  /skill install OWNER/REPO"))
-                    for n, info in sk.items():
-                        meta_p = os.path.join(os.path.dirname(info["path"]), ".ocean_skill_meta.json")
-                        badge = ""
-                        if os.path.isfile(meta_p):
-                            try:
-                                sm = json.load(open(meta_p, encoding="utf-8"))
-                                badge = DIM(f"  [{sm.get('source')}@{sm.get('sha')}]")
-                            except (OSError, ValueError):
-                                pass
-                        print("  " + FOAM(n) + DIM(" -- " + info["description"][:80]) + badge)
-                else:
-                    print(DIM("  /skill install OWNER/REPO  ·  /skill list"))
             elif cmd == "/theme":
-                if arg in ("military", "ocean", "code", "reef", "midnight", "sunrise"):
+                if arg in ("military", "ocean"):
                     s.cfg["theme"] = arg
                     save_cfg(s.cfg)
                     print(DIM("  theme → ") + FOAM(arg) + DIM("  (takes effect next time you open Ocean Code)"))
                 else:
-                    print(DIM("  theme: ") + FOAM(THEME) + DIM("  · /theme military|ocean|code|reef|midnight|sunrise"))
+                    print(DIM("  theme: ") + FOAM(THEME) + DIM("  · /theme military|ocean"))
             elif cmd == "/brains":
                 brains_table(s)
             elif cmd == "/speed":
@@ -5448,8 +6963,7 @@ def repl(s):
                 print("\n".join(f"  {n}: {v['description']}" for n, v in sk.items()) or "  (none) put folders with SKILL.md in ~/.ocean/skills")
             elif cmd == "/init":
                 try:
-                    s.turn("Look around this project (list_dir, read the key files) and write OCEAN.md in the project root: "
-                           "what it is, how to run it, how to test it, code style, gotchas. Under 50 lines.")
+                    s.turn(_init_instruction(s.root))
                 except KeyboardInterrupt:
                     print(YEL("\n  interrupted"))
             else:
@@ -5467,155 +6981,7 @@ def repl(s):
         s.brains.touch()          # the 5-minute keep-warm window starts after the answer, not when you hit enter
 
 
-def wizard_init():
-    """ocean init -- owner 2026-12-10, "biggest barrier [is] auto detect windows linux termux gpu
-    availability": one screen, no questions asked, that detects the platform and GPU, picks a
-    sensible default brain for this machine, and saves it. Re-runnable any time; never required."""
-    print(BOLD(OCEAN("OCEAN CODE INIT")))
-    if sys.platform == "win32":
-        osname = "Windows"
-    elif sys.platform == "darwin":
-        osname = "macOS (Apple Silicon)" if platform.machine() == "arm64" else "macOS (Intel)"
-    elif os.path.exists("/data/data/com.termux"):
-        osname = "Android (Termux)"
-    else:
-        osname = "Linux"
-    print("  platform  " + FOAM(osname) + DIM(f"  ({platform.machine()})"))
-
-    gpu = None
-    if shutil.which("nvidia-smi"):
-        try:
-            out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                                  capture_output=True, text=True, timeout=5).stdout.strip()
-            gpu = out.splitlines()[0] if out else "NVIDIA GPU present (name unknown)"
-        except (OSError, subprocess.SubprocessError):
-            gpu = "NVIDIA GPU present (nvidia-smi query failed)"
-    elif osname.startswith("macOS") and platform.machine() == "arm64":
-        gpu = "Apple Silicon (Metal)"
-    print("  GPU       " + (FOAM(gpu) if gpu else DIM("none detected -- CPU/cloud brains only")))
-
-    big_gpu = bool(gpu) and any(tag in (gpu or "") for tag in ("A100", "H100", "RTX 40", "RTX 50", "L40"))
-    rec = "max" if big_gpu else ("fast" if gpu else "free")
-    print("  brain     " + BOLD(rec) + DIM("  (recommended for this machine; change any time with /brain or --brain)"))
-
-    cfg = load_cfg()
-    cfg["brain"] = rec
-    save_cfg(cfg)
-    print(DIM(f"  saved to {CFG_PATH}"))
-    print(DIM("\n  run: ") + FOAM("ocean") + DIM(" to start, or ") + FOAM("ocean -p \"your task\"") + DIM(" for one-shot."))
-
-
-def _run_agent_task(cfg, root, prompt):
-    """Shared by every mcp-server tool: real Session, full capability, agent loop, stdout isolated
-    from the JSON-RPC stream. Returns (result_text, session) so a caller can record a lesson from it."""
-    real_stdout = sys.stdout
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            s = Session(cfg, root, auto_yes=True)
-            result = (s.super_turn if s.super_on else s.turn)(prompt)
-        return result, s
-    finally:
-        sys.stdout = real_stdout
-
-
-def mcp_server_main():
-    """ocean mcp-server -- owner 2026-12-10, "launch an ocean code cli mcp server": Ocean Code AS an
-    MCP server over stdio (the inverse of /mcp, which makes it a CLIENT of other servers). auto_yes
-    is required, not optional -- stdin is occupied by the MCP protocol here, so there's no terminal
-    to ask a human at each step; trust is established once, at the point the client configures this
-    server, same as any other MCP tool that can write files or run commands.
-
-    Tools:
-      ocean_task(prompt, cwd?)                          -- any task, through the normal agent loop
-      ocean_translate(text, source_lang, target_lang)    -- owner 2026-12-10: "intelligent language
-          to language... keep it on the same path" -- translation runs through the SAME agent loop
-          (so it plans, translates, checks and fixes its own output, same as any other task) rather
-          than a bespoke one-shot call, and is scoped-recalled/relearned per exact language pair via
-          the existing learn_record()/lessons.jsonl system, tagged source="translate:SRC->DST"."""
-    cfg = load_cfg()
-
-    def send(msg):
-        sys.stdout.write(json.dumps(msg) + "\n")
-        sys.stdout.flush()
-
-    TOOLS_SCHEMA = [
-        {"name": "ocean_task",
-         "description": "Run a coding task through Ocean Code's own agent loop (plan, act, "
-                         "verify, self-critique, fix) and return the result. Full file/bash "
-                         "access in the given directory, same as `ocean -p PROMPT --yes`.",
-         "inputSchema": {"type": "object",
-                          "properties": {"prompt": {"type": "string", "description": "the task to do"},
-                                          "cwd": {"type": "string", "description": "working directory (default: current)"}},
-                          "required": ["prompt"]}},
-        {"name": "ocean_translate",
-         "description": "Translate text through Ocean Code's own agent loop instead of one raw model "
-                         "call: it plans the translation, does it, then checks and fixes its own "
-                         "output before returning. Recalls what it learned about this exact language "
-                         "pair from past translations, and writes a fresh lesson back after, so the "
-                         "next one in the same pair starts smarter.",
-         "inputSchema": {"type": "object",
-                          "properties": {"text": {"type": "string", "description": "the text to translate"},
-                                          "source_lang": {"type": "string", "description": "e.g. English"},
-                                          "target_lang": {"type": "string", "description": "e.g. French"},
-                                          "cwd": {"type": "string", "description": "working directory (default: current)"}},
-                          "required": ["text", "source_lang", "target_lang"]}},
-    ]
-
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except ValueError:
-            continue
-        method, mid, params = req.get("method"), req.get("id"), req.get("params") or {}
-        if method == "initialize":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "protocolVersion": "2025-06-18", "serverInfo": {"name": "ocean-code", "version": VERSION},
-                "capabilities": {"tools": {}}}})
-        elif method == "notifications/initialized":
-            continue
-        elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS_SCHEMA}})
-        elif method == "tools/call" and mid is not None:
-            try:
-                name, args = params.get("name"), params.get("arguments") or {}
-                root = os.path.realpath(args.get("cwd") or os.getcwd())
-                if name == "ocean_translate":
-                    src_l, dst_l, text = args.get("source_lang", ""), args.get("target_lang", ""), args.get("text", "")
-                    pair_tag = f"translate:{src_l.strip().lower()}->{dst_l.strip().lower()}"
-                    _, kept = learn_rows()
-                    notes = [r["messages"][-1]["content"][:300] for r in kept if r["meta"].get("source") == "ocean_code:" + pair_tag][-2:]
-                    hint = ("\n\nNotes from past " + src_l + "->" + dst_l + " translations you did:\n"
-                            + "\n---\n".join(notes)) if notes else ""
-                    prompt = (f"Translate the following {src_l} text into {dst_l}. Prove the translation is "
-                              "accurate and natural before giving your final answer (e.g. reason about idiom "
-                              "and register, not just word-for-word). Return ONLY the translated text as your "
-                              "final answer, nothing else." + hint + f"\n\nText to translate:\n{text}")
-                    result, s = _run_agent_task(cfg, root, prompt)
-                    try:
-                        key, _, _ = s.brains.resolve(s.brain)
-                        learn_record(s.msgs[1:], key, s.brains.last.get("label") or s.brain, source=pair_tag)
-                    except Exception:  # noqa: BLE001 -- a lesson failing to save must never fail the translation
-                        pass
-                else:
-                    result, _ = _run_agent_task(cfg, root, args.get("prompt", ""))
-                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": result or ""}], "isError": False}})
-            except Exception as e:  # noqa: BLE001
-                send({"jsonrpc": "2.0", "id": mid,
-                      "result": {"content": [{"type": "text", "text": f"ERROR: {type(e).__name__}: {e}"}], "isError": True}})
-        elif mid is not None:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"message": f"unknown method {method!r}"}})
-
-
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "init":
-        wizard_init()
-        return
-    if len(sys.argv) > 1 and sys.argv[1] == "mcp-server":
-        mcp_server_main()
-        return
     ap = argparse.ArgumentParser(prog="ocean", description="Ocean Code - a coding agent on your own Ocean Blue models")
     ap.add_argument("-p", "--print", dest="prompt", help="run one task and exit")
     ap.add_argument("-c", "--continue", dest="cont", action="store_true", help="continue the last session in this folder")

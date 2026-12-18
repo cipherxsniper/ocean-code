@@ -9,14 +9,13 @@ Stdlib only. Imported by ocean_code.py; every tool here has the same (root, args
   import_claude_skills   copies Claude Code skills whose license allows it (MIT/Apache/BSD/ISC/your own) into ~/.ocean/skills;
                proprietary skills (e.g. Anthropic's built-in ones) are never copied
 """
+import base64
 import html
 import json
 import os
-import queue
 import re
 import shutil
 import subprocess
-import threading
 import time
 import urllib.parse
 import urllib.request
@@ -120,10 +119,7 @@ def t_multi_edit(root, a, s=None):
 
 # ---------------------------------------------------------------- MCP (HTTP) client
 def mcp_servers():
-    """Claude Code's MCP servers (~/.claude.json mcpServers, user scope) + ~/.ocean/mcp.json (same shape).
-    2026-12-10 (owner: "adopt mcp context protocol[,] anthropic's existing servers[:] github postgres aws"):
-    both real MCP transports now, not just HTTP -- the official Anthropic-maintained servers (github,
-    postgres, filesystem, ...) ship as stdio (a command to spawn), which this didn't support before."""
+    """Claude Code's HTTP MCP servers (~/.claude.json mcpServers, user scope) + ~/.ocean/mcp.json (same shape)."""
     out = {}
     for p in (os.path.expanduser("~/.claude.json"), os.path.join(HOME, "mcp.json")):
         try:
@@ -132,85 +128,19 @@ def mcp_servers():
             continue
         for name, sv in (d.get("mcpServers") or {}).items():
             if (sv.get("type") in ("http", "streamable-http") or sv.get("url")) and sv.get("url"):
-                out[name] = {"transport": "http", "url": sv["url"], "headers": sv.get("headers") or {}, "from": os.path.basename(p)}
-            elif sv.get("command"):
-                out[name] = {"transport": "stdio", "command": sv["command"], "args": sv.get("args") or [],
-                             "env": sv.get("env") or {}, "from": os.path.basename(p)}
+                out[name] = {"url": sv["url"], "headers": sv.get("headers") or {}, "from": os.path.basename(p)}
     return out
 
 
 class MCP:
-    """2026-12-10: supports both real MCP transports. HTTP/streamable-http (unchanged from before) and
-    stdio (new) -- a local command spawned once per server name and kept alive across calls, talking
-    newline-delimited JSON-RPC over stdin/stdout, the way the official Anthropic servers (github,
-    postgres, filesystem, ...) actually ship."""
-    _sessions = {}      # http: name -> session id
-    _procs = {}         # stdio: name -> Popen
-    _queues = {}        # stdio: name -> Queue of raw stdout lines
-    _initialized = set()  # stdio: names that completed the initialize handshake
+    _sessions = {}
 
     def __init__(self, name):
         sv = mcp_servers().get(name)
         if not sv:
             raise ValueError(f"no MCP server {name!r}; have: {', '.join(mcp_servers()) or 'none'}")
-        self.name, self.transport, self.n = name, sv["transport"], 0
-        if self.transport == "http":
-            self.url, self.headers = sv["url"], dict(sv["headers"])
-            self.sid = MCP._sessions.get(name)
-        else:
-            self.command, self.args, self.env = sv["command"], sv["args"], sv["env"]
-
-    def _spawn(self):
-        p = MCP._procs.get(self.name)
-        if p is None or p.poll() is not None:
-            full_env = dict(os.environ, **self.env)
-            p = subprocess.Popen([self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, env=full_env)
-            q = queue.Queue()
-
-            def pump(stdout=p.stdout, q=q):
-                for line in stdout:
-                    q.put(line)
-            threading.Thread(target=pump, daemon=True).start()
-            MCP._procs[self.name], MCP._queues[self.name] = p, q
-            MCP._initialized.discard(self.name)
-        return p, MCP._queues[self.name]
-
-    def _rpc_http(self, body, timeout):
-        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": UA, **self.headers}
-        if self.sid:
-            h["Mcp-Session-Id"] = self.sid
-        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=h, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            self.sid = r.headers.get("Mcp-Session-Id") or self.sid
-            raw = r.read().decode("utf-8", "replace")
-            ctype = r.headers.get("Content-Type", "")
-        if "id" not in body or not raw.strip():
-            return None
-        if "text/event-stream" in ctype or raw.lstrip().startswith(("event:", "data:")):
-            msgs = [json.loads(ln[5:].strip()) for ln in raw.splitlines() if ln.startswith("data:") and ln[5:].strip()]
-            return next((m for m in msgs if m.get("id") == body.get("id")), msgs[-1] if msgs else {})
-        return json.loads(raw)
-
-    def _rpc_stdio(self, body, timeout):
-        p, q = self._spawn()
-        p.stdin.write(json.dumps(body) + "\n")
-        p.stdin.flush()
-        if "id" not in body:
-            return None
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                line = q.get(timeout=max(0.05, deadline - time.time()))
-            except queue.Empty:
-                break
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            if d.get("id") == body.get("id"):
-                return d
-        raise RuntimeError(f"timed out waiting for a response from {self.name}")
+        self.name, self.url, self.headers = name, sv["url"], dict(sv["headers"])
+        self.sid, self.n = MCP._sessions.get(name), 0
 
     def _rpc(self, method, params=None, notify=False, timeout=60):
         self.n += 1
@@ -219,23 +149,31 @@ class MCP:
             body["params"] = params
         if not notify:
             body["id"] = self.n
-        d = (self._rpc_http if self.transport == "http" else self._rpc_stdio)(body, timeout)
-        if not d:
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": UA, **self.headers}
+        if self.sid:
+            h["Mcp-Session-Id"] = self.sid
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=h, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            self.sid = r.headers.get("Mcp-Session-Id") or self.sid
+            raw = r.read().decode("utf-8", "replace")
+            ctype = r.headers.get("Content-Type", "")
+        if notify or not raw.strip():
             return None
+        if "text/event-stream" in ctype or raw.lstrip().startswith(("event:", "data:")):
+            msgs = [json.loads(ln[5:].strip()) for ln in raw.splitlines() if ln.startswith("data:") and ln[5:].strip()]
+            d = next((m for m in msgs if m.get("id") == body.get("id")), msgs[-1] if msgs else {})
+        else:
+            d = json.loads(raw)
         if d.get("error"):
             raise RuntimeError(str(d["error"].get("message") or d["error"])[:300])
         return d.get("result")
 
     def connect(self):
-        ready = self.sid if self.transport == "http" else (self.name in MCP._initialized)
-        if not ready:
+        if not self.sid:
             self._rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                      "clientInfo": {"name": "ocean-code-premium", "version": "1.1"}})
             self._rpc("notifications/initialized", notify=True)
-            if self.transport == "http":
-                MCP._sessions[self.name] = self.sid
-            else:
-                MCP._initialized.add(self.name)
+            MCP._sessions[self.name] = self.sid
         return self
 
     def tools(self):
@@ -251,7 +189,7 @@ def t_mcp(root, a, s=None):
     server = a.get("server")
     if not server:
         sv = mcp_servers()
-        return "MCP servers: " + (", ".join(f"{k} [{v['transport']}] ({v['from']})" for k, v in sv.items()) or "none set up")
+        return "MCP servers: " + (", ".join(f"{k} ({v['from']})" for k, v in sv.items()) or "none set up")
     try:
         m = MCP(server)
         if not a.get("tool"):
@@ -288,6 +226,38 @@ def voice_start():
                                 creationflags=0x08000000)   # CREATE_NO_WINDOW
     except OSError:
         return None
+
+
+def speak(text, wait=False, lang=None):
+    """Speak text aloud with Windows' built-in offline voice (System.Speech.Synthesis) — no installs, no network.
+    The text is passed base64-encoded so quotes, newlines and $ in it can never break or inject into the command.
+    lang (e.g. 'es', 'fr', 'ja') picks an installed voice whose culture matches, for language-to-language /voice;
+    falls back to the default voice when none is installed. Returns True if speech started. wait=True blocks until it
+    finishes. Safe no-op off Windows or on empty text."""
+    if os.name != "nt" or not (text or "").strip():
+        return False
+    b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    pick = ""
+    if lang:
+        lc = re.sub(r"[^A-Za-z-]", "", str(lang))         # culture prefix only; strip anything that could inject
+        if lc:
+            pick = ("$v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name "
+                    "-like '" + lc + "*' } | Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; ")
+    ps = ("try { Add-Type -AssemblyName System.Speech } catch { exit }; "
+          "$t = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "')); "
+          "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 1; " + pick + "$s.Speak($t)")
+    try:
+        p = subprocess.Popen(["powershell", "-NoProfile", "-Command", ps],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                             creationflags=0x08000000)   # CREATE_NO_WINDOW
+        if wait:
+            try:
+                p.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                pass
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 # ---------------------------------------------------------------- location
@@ -513,8 +483,64 @@ def _is_write_sql(a):
     return not q.startswith(("SELECT", "PRAGMA", "WITH", "EXPLAIN"))
 
 
+def t_compare(root, a, s=None):
+    """v6.5.5 swap & compare: get a SECOND implementation (from the Claude Code CLI) for the same task, run BOTH against
+    the test, keep the winner. Teaches by competition. {module?, test, task, impl_a?, impl_b?}."""
+    import os
+    try:
+        import compare as CMP
+    except Exception as e:  # noqa: BLE001
+        return f"ERROR: compare module not available: {e}"
+    module = a.get("module") or "solution"
+    test = a.get("test") or ""
+    task = a.get("task") or ""
+    impl_a = a.get("impl_a")
+    if impl_a is None:
+        p = os.path.join(root, module + ".py")
+        impl_a = open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else ""
+    if not test or not (impl_a or task):
+        return ("ERROR: compare needs {\"test\": <assert/pytest code that imports the module>, and either "
+                "\"module\" (a file to read as impl A) or \"impl_a\", plus \"task\" so a 2nd impl can be fetched}")
+    impl_b = a.get("impl_b") or CMP.second_impl_via_claude(task or ("implement " + module), module=module)
+    if not impl_b:
+        return "ERROR: could not get a second implementation (Claude Code CLI not found or returned nothing)"
+    probes = a.get("probes") or ()        # expressions like ["f('')","f([])"] -> differential testing when both pass
+    r = CMP.compare_impls(impl_a, impl_b, test, module=module, probes=probes)
+    out = [f"winner: {r.winner or 'none yet'} — {r.reason}",
+           f"  A (yours): {'PASS' if r.a.passed else 'FAIL exit ' + str(r.a.exit)}  ({r.a.lines} lines)",
+           f"  B (2nd opinion): {'PASS' if r.b.passed else 'FAIL exit ' + str(r.b.exit)}  ({r.b.lines} lines)"]
+    if r.winner == "B":
+        out.append("B wins — swap it in: write_file " + module + ".py with B, then rerun the test. B below:")
+        out.append("```python\n" + r.b.code[:2200] + "\n```")
+    elif r.winner == "A":
+        out.append("your implementation holds up. Keep A.")
+    elif r.disagree:
+        out.append("both pass your test but DISAGREE on the inputs above — your test has a gap. Decide the right answer "
+                   "for each, add them as tests, then rerun compare so a real winner emerges.")
+    else:
+        out.append("neither passed — read both failures (A: " + r.a.tail[-200:].replace(chr(10), ' ') + ") and fix.")
+    return "\n".join(out)
+
+
+def t_rule(root, a, s=None):
+    """v6.5.7 reusable rules. {"save":{"rule":...,"failing_input"?,"diff"?,"tags"?,"task"?}} stores a one-line lesson;
+    {"recall":"<task>"} lists rules that match a task. Rules whose tags match a task are auto-injected before coding."""
+    try:
+        import rules as RB
+    except Exception as e:  # noqa: BLE001
+        return f"ERROR: rules module not available: {e}"
+    if a.get("save"):
+        sv = a["save"] if isinstance(a["save"], dict) else {"rule": str(a["save"])}
+        r = RB.add_rule(sv.get("rule", ""), tags=sv.get("tags"), failing_input=sv.get("failing_input", ""),
+                        diff=sv.get("diff", ""), task=sv.get("task", ""))
+        return ("saved rule: " + r["rule"] + "  [tags: " + ", ".join(r["tags"]) + "]") if r else "ERROR: empty rule"
+    q = a.get("recall") or a.get("task") or ""
+    rs = RB.recall_rules(q) if q else RB._load()[-5:]
+    return "\n".join("- " + r["rule"] + f"  [used {r.get('used', 0)}x]" for r in rs) or "no matching rules yet"
+
+
 TOOLS = {"web_search": t_web_search, "multi_edit": t_multi_edit, "mcp": t_mcp, "location": t_location,
-         "http": t_http, "net": t_net, "sql": t_sql}
+         "http": t_http, "net": t_net, "sql": t_sql, "compare": t_compare, "rule": t_rule}
 READ_ONLY = {"web_search", "location", "net"}      # net = read-only diagnostics; http GET is looking, other methods ask
 DOC = ("web_search {\"query\",\"n\"?} search the web: titles, links, snippets | "
        "multi_edit {\"path\",\"edits\":[{\"old\",\"new\",\"all\"?}]} several exact replacements, all or nothing\n"
@@ -522,4 +548,8 @@ DOC = ("web_search {\"query\",\"n\"?} search the web: titles, links, snippets | 
        "{\"server\":\"wink\",\"tool\":\"wink_tail\",\"args\":{\"n\":20}} | location {} where the operator is\n"
        "http {\"url\",\"method\"?,\"headers\"?,\"json\"?,\"body\"?} real HTTP/API client (GET free; POST/PUT/DELETE ask) | "
        "net {\"action\":\"dns|http|tls|reach\",\"host\",\"port\"?} network diagnostics for one host (DNS, TLS cert, reachability)\n"
-       "sql {\"db\",\"query\",\"params\"?} query a SQLite database (SELECT/PRAGMA free; writes ask)")
+       "sql {\"db\",\"query\",\"params\"?} query a SQLite database (SELECT/PRAGMA free; writes ask)\n"
+       "compare {\"module\",\"test\",\"task\"} swap & compare: fetch a 2nd implementation from Claude, run BOTH against "
+       "your test, keep the winner — use it after writing a solution to check it against an independent one\n"
+       "rule {\"save\":{\"rule\":\"one-line lesson\",\"failing_input\"?,\"tags\"?}} | {\"recall\":\"<task>\"} "
+       "save or recall reusable coding rules (matching rules are auto-injected before you code)")
