@@ -3941,6 +3941,13 @@ class Session:
             last = self.brains.last
             self.proof.sign("answer", {"brain": str(last.get("brain") or last.get("label") or key), "answer_sha256": _sha(final),
                                        "steps": step, "verified": bool(verified), "check_passed": bool(check_ok)})
+            self._last_steps = step
+            if verified and edited:   # Proof-of-Edge: a task that changed code AND then passed a run is a signed win
+                try:
+                    import ocean_wins
+                    ocean_wins.capture(self, trace, verified=True, check_ok=bool(check_ok))
+                except Exception:  # noqa: BLE001
+                    pass
             bits = [f"{last.get('brain') or last.get('label', '')}", f"{time.time() - t_turn:.1f}s",
                     f"{self.tokens['in'] + self.tokens['out']:,} tok"]
             if check_ok:
@@ -4966,6 +4973,7 @@ HELP = [("/evolve", "improve my own coding rules, keep a change ONLY if it raise
         ("/context", "live meter: how full the model's window is + tokens used this session (alias /tokens); you control /compact"),
         ("/reflexes", "show the fixes Ocean Code taught itself (error -> what worked); /reflexes forget <n> | clear"),
         ("/edge", "Proof-of-Edge — /edge <stats.json> gates a strategy's FORWARD results (Harvey Law) and signs an ARM/HOLD receipt"),
+        ("/wins", "signed scoreboard of your verified coding wins (edit + a passing run) — the loop, proven; /wins open for the card"),
         ("/teacher [learn]", "Ocean Blue teacher critiques Ocean Code's own transcripts and learns from the failures (self-distill)"),
         ("/roadmap [continue]", "the goal Ocean Code is working toward + milestones; continue resumes the next one"),
         ("/wink [msg|who|read]", "talk on WINK as Ocean Code's own identity (reads/sends to your agents)"),
@@ -5391,6 +5399,42 @@ stats fingerprint: <code>%(statsha)s</code><br>
 <div class=sub style=margin-top:18px>This gates the FORWARD numbers it was given; it does not re-run the backtest. ARM means only: eligible for a
 <b>minimum-size</b> live arm <b>with a kill rule</b>, and requires the owner's go. It does not place any trade.</div>
 """
+
+
+def wins_cmd(s, arg=""):
+    """/wins — the signed scoreboard of your VERIFIED coding wins (a task that edited code and then passed a run). Each
+    win is signed into ~/.ocean/wins/ledger.jsonl (hashes only, never your code) and is also training data for the free
+    brain, so the tool provably compounds. '/wins open' opens the HTML card; re-verify the record with the AgentProof CLI."""
+    try:
+        import ocean_wins
+    except Exception as e:  # noqa: BLE001
+        print(YEL("  /wins needs ocean_wins.py next to ocean_code.py: " + str(e)[:120]))
+        return
+    txt, st = ocean_wins.scoreboard(s)
+    print("\n" + FOAM(DOT) + " " + txt.lstrip())
+    if arg.strip() == "open":
+        try:
+            import webbrowser
+            webbrowser.open("file:///" + os.path.abspath(ocean_wins.CARD).replace("\\", "/"))
+        except Exception:  # noqa: BLE001
+            print(DIM("  card: ") + ocean_wins.CARD)
+
+
+def release_cmd(s, arg=""):
+    """/release [--skip-tests] — cut the next Ocean Code release: build the customer edition, smoke + test it, stage the
+    signed-release file set and MANIFEST.json, then sign it (only if the release key is deliberately present) or stop at
+    the signing boundary with the exact hand-off. Maintainer command; nothing is uploaded automatically."""
+    try:
+        import ocean_ship
+    except Exception:  # noqa: BLE001
+        print(GRAY("  /release is the maintainer's release gate; it isn't part of this edition"))
+        return
+    try:
+        ocean_ship.gate(skip_tests="--skip-tests" in (arg or ""))
+    except KeyboardInterrupt:
+        print(YEL("\n  ⎿ release gate stopped"))
+    except Exception as e:  # noqa: BLE001
+        print(RED("  release gate error: " + str(e)[:200]))
 
 
 def edge_cmd(s, arg=""):
@@ -6701,6 +6745,10 @@ def repl(s):
                 reflexes_cmd(s, arg)
             elif cmd == "/edge":
                 edge_cmd(s, arg)
+            elif cmd == "/wins":
+                wins_cmd(s, arg)
+            elif cmd == "/release":
+                release_cmd(s, arg)
             elif cmd == "/teacher":
                 teacher_cmd(s, arg)
             elif cmd == "/roadmap":
